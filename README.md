@@ -1,6 +1,12 @@
-# brewbox
+<p align="center">
+  <img src="assets/logo.png" alt="brewbox logo" width="160" />
+</p>
 
-Standalone macOS CLI (Apple Silicon & Intel) for per-project Homebrew package isolation.
+<h1 align="center">brewbox</h1>
+
+<p align="center">
+  Standalone macOS CLI (Apple Silicon &amp; Intel) for per-project Homebrew package isolation.
+</p>
 
 `brewbox` gives each repository a project-local Homebrew prefix in `.brewbox/` declared in `brewbox.json`, while letting non-relocatable or shared system tools stay on host Homebrew (`"source": "host"`). It compiles to a single Go binary with zero third-party dependencies.
 
