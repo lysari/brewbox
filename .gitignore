@@ -2,3 +2,5 @@
 bin/
 .DS_Store
 homebrew/
+*.test
+coverage.out

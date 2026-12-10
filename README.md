@@ -37,6 +37,30 @@ brewbox shell
 brewbox run -- jq --version
 ```
 
+## AI Agent Prompt (Existing Projects)
+
+Copy and paste this prompt into your AI coding agent inside an existing repository to onboard it to `brewbox`:
+
+```text
+Set up `brewbox` for this repository without breaking existing configuration:
+
+1. Verify `brewbox` is installed and available on `PATH` (run `brewbox --version`). If it is missing, stop and tell me how to install or build it.
+2. Inspect existing project files (`Brewfile`, `package.json`, `.nvmrc`, `.node-version`, `pyproject.toml`, `.python-version`, `go.mod`, `Makefile`, CI workflows, etc.) to detect required CLI tools, runtime versions, environment variables, and common project scripts.
+3. Initialize `brewbox` safely:
+   - Do not overwrite an existing `brewbox.json`; if one already exists, update it in place.
+   - Otherwise run `brewbox init`, and if a `Brewfile` exists, import its formulas with `brewbox import Brewfile`.
+4. Add detected Homebrew packages with the right isolation strategy:
+   - Use `--isolated` (default) for relocatable CLI tools, passing `--version <v>` for versioned formulas (for example, `brewbox add node --version 22`).
+   - Use `--host` for non-relocatable or shared system formulas (such as `git`, `python@3.12`, or `openssl@3`) to avoid slow source builds.
+5. Update `brewbox.json` to configure:
+   - `env` for non-secret project environment variables.
+   - `scripts` for common dev/test/lint commands (and `init_hook` if helpful when entering `brewbox shell`).
+   - `"mode"`: keep `"relaxed"` by default, or set `"strict"` if isolation from global Homebrew is needed.
+6. Run `brewbox install` to reconcile `.brewbox/` and generate `brewbox.lock`.
+7. Verify the setup with `brewbox doctor` and `brewbox status`, and confirm `.brewbox/` is in `.gitignore` (keeping `brewbox.json` and `brewbox.lock` tracked).
+8. Summarize the detected tools, `--isolated` vs `--host` choices, configured `env`/`scripts`/`mode`, and any warnings or manual follow-up steps.
+```
+
 ## Command Reference
 
 Global flags: `-h`, `--help` (show help), `-v`, `--version` (show version).
@@ -221,3 +245,7 @@ go build -o bin/brewbox ./cmd/brewbox
 ```
 
 See [ROADMAP.md](ROADMAP.md) for architecture notes and milestone history.
+
+## License
+
+`brewbox` is released under the MIT License. See [LICENSE](LICENSE) for details.
