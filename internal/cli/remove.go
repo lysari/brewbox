@@ -98,6 +98,11 @@ func removePackage(dir, name string, mgr packageManager, stdout io.Writer) error
 	if err := manifest.Save(manifestPath, m); err != nil {
 		return err
 	}
+	if m.EffectiveMode() == manifest.ModeStrict {
+		if err := mgr.SyncHostShims(context.Background(), m); err != nil {
+			return err
+		}
+	}
 
 	formula := prefix.FormulaName(name, pkg.Version)
 	if _, err := fmt.Fprintf(stdout, "Removed %s from %s.\n", formula, manifest.FileName); err != nil {

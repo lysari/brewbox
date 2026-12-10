@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "name": "node-example",
+  "packages": {
+    "node": {
+      "source": "isolated",
+      "version": "22"
+    },
+    "jq": {
+      "source": "isolated"
+    },
+    "git": {
+      "source": "host"
+    }
+  },
+  "env": {
+    "NODE_ENV": "development"
+  },
+  "scripts": {
+    "check": "node --version && npm --version && jq --version && git --version"
+  }
+}

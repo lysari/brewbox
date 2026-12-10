@@ -1,0 +1,74 @@
+name: Setup brewbox
+description: Build and install brewbox onto PATH, optionally cache Homebrew and .brewbox/, and run brewbox install.
+
+inputs:
+  working-directory:
+    description: Project directory containing brewbox.json
+    required: false
+    default: '.'
+  install:
+    description: Run brewbox install after setting up the CLI
+    required: false
+    default: 'true'
+  frozen:
+    description: Pass --frozen to brewbox install (requires an up-to-date brewbox.lock)
+    required: false
+    default: 'true'
+  cache:
+    description: Cache ~/Library/Caches/Homebrew and <working-directory>/.brewbox
+    required: false
+    default: 'true'
+  go-version:
+    description: Go version used to build brewbox from source when not already on PATH
+    required: false
+    default: 'stable'
+
+runs:
+  using: composite
+  steps:
+    - name: Verify macOS runner
+      shell: bash
+      run: |
+        if [ "$(uname -s)" != "Darwin" ]; then
+          echo "setup-brewbox requires a macOS runner." >&2
+          exit 1
+        fi
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ inputs.go-version }}
+
+    - name: Build brewbox and add to PATH
+      shell: bash
+      run: |
+        install_dir="${RUNNER_TEMP}/brewbox-bin"
+        mkdir -p "$install_dir"
+        action_repo="$(cd "${{ github.action_path }}/../../.." && pwd)"
+        (
+          cd "$action_repo"
+          go build -o "${install_dir}/brewbox" ./cmd/brewbox
+        )
+        echo "$install_dir" >> "$GITHUB_PATH"
+
+    - name: Cache Homebrew downloads and project prefix
+      if: inputs.cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/Library/Caches/Homebrew
+          ${{ inputs.working-directory }}/.brewbox
+        key: brewbox-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(format('{0}/brewbox.lock', inputs.working-directory), format('{0}/brewbox.json', inputs.working-directory)) }}
+        restore-keys: |
+          brewbox-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install project packages
+      if: inputs.install == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        if [ "${{ inputs.frozen }}" = "true" ]; then
+          brewbox install --frozen
+        else
+          brewbox install
+        fi

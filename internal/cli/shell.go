@@ -46,11 +46,8 @@ func runShell(args []string, out outputStreams) int {
 		return 1
 	}
 
-	m, err := manifest.Load(filepath.Join(dir, manifest.FileName))
+	m, err := loadEffectiveManifest(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			err = fmt.Errorf("%s not found; run \"brewbox init\" first", manifest.FileName)
-		}
 		if _, writeErr := fmt.Fprintf(out.stderr, "brewbox shell: %v\n", err); writeErr != nil {
 			return 1
 		}
@@ -64,22 +61,38 @@ func runShell(args []string, out outputStreams) int {
 		return 0
 	}
 
-	projectName := strings.TrimSpace(m.Name)
-	if projectName == "" {
-		projectName = filepath.Base(dir)
-	}
-
-	return execProjectShell(dir, projectName, out)
+	return execProjectShell(dir, m, out)
 }
 
-func execProjectShell(dir, projectName string, out outputStreams) int {
+type shellConfig struct {
+	shellPath string
+	baseEnv   []string
+	pathLine  string
+	initHook  string
+}
+
+func execProjectShell(dir string, m *manifest.Manifest, out outputStreams) int {
 	shellPath := strings.TrimSpace(os.Getenv("SHELL"))
 	if shellPath == "" {
 		shellPath = defaultShell
 	}
 
+	projectName := strings.TrimSpace(m.Name)
+	if projectName == "" {
+		projectName = filepath.Base(dir)
+	}
+
+	mode := m.EffectiveMode()
+	initHook := m.Scripts["init_hook"]
 	p := prefix.New(dir)
-	cmd, cleanup, err := buildShellCommand(shellPath, p)
+	projectEnv := p.EnvForManifest(os.Environ(), m)
+	cfg := shellConfig{
+		shellPath: shellPath,
+		baseEnv:   projectEnv,
+		initHook:  initHook,
+	}
+
+	cmd, cleanup, err := buildShellCommand(p, cfg, mode)
 	if err != nil {
 		if _, writeErr := fmt.Fprintf(out.stderr, "brewbox shell: %v\n", err); writeErr != nil {
 			return 1
@@ -90,8 +103,20 @@ func execProjectShell(dir, projectName string, out outputStreams) int {
 		defer cleanup()
 	}
 
-	if _, err := fmt.Fprintf(out.stdout, "Entering brewbox shell (%s). Type 'exit' to leave.\n", projectName); err != nil {
+	entryHint := fmt.Sprintf("Entering brewbox shell (%s). Type 'exit' to leave.\n", projectName)
+	if mode == manifest.ModeStrict {
+		entryHint = fmt.Sprintf("Entering brewbox shell (%s, strict mode). Type 'exit' to leave.\n", projectName)
+	}
+	if _, err := io.WriteString(out.stdout, entryHint); err != nil {
 		return 1
+	}
+
+	shellName := filepath.Base(shellPath)
+	needsExternalInitHook := initHook != "" && shellName != "zsh" && shellName != "bash"
+	if needsExternalInitHook {
+		if code := runInitHook(initHook, projectEnv, out); code != 0 {
+			return code
+		}
 	}
 
 	cmd.Stdin = os.Stdin
@@ -111,23 +136,52 @@ func execProjectShell(dir, projectName string, out outputStreams) int {
 	return 0
 }
 
-func buildShellCommand(shellPath string, p *prefix.Prefix) (*exec.Cmd, func(), error) {
-	baseEnv := p.Env(os.Environ())
-	pathPrefix := p.BinDir() + string(os.PathListSeparator) + p.SbinDir()
+func runInitHook(initHook string, env []string, out outputStreams) int {
+	cmd := exec.Command("/bin/sh", "-c", initHook)
+	cmd.Env = env
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = out.stdout
+	cmd.Stderr = out.stderr
 
-	switch filepath.Base(shellPath) {
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		if _, writeErr := fmt.Fprintf(out.stderr, "brewbox shell: running init_hook: %v\n", err); writeErr != nil {
+			return 1
+		}
+		return 1
+	}
+	return 0
+}
+
+func buildShellCommand(p *prefix.Prefix, cfg shellConfig, mode string) (*exec.Cmd, func(), error) {
+	pathPrefix := p.BinDir() + string(os.PathListSeparator) + p.SbinDir()
+	cfg.pathLine = fmt.Sprintf("export PATH=%s\"${PATH:+:$PATH}\"\n", quoteShellArg(pathPrefix))
+	if mode == manifest.ModeStrict {
+		var strictPath string
+		for _, entry := range cfg.baseEnv {
+			if k, v, ok := strings.Cut(entry, "="); ok && k == "PATH" {
+				strictPath = v
+			}
+		}
+		cfg.pathLine = fmt.Sprintf("export PATH=%s\n", quoteShellArg(strictPath))
+	}
+
+	switch filepath.Base(cfg.shellPath) {
 	case "zsh":
-		return buildZshCommand(shellPath, baseEnv, pathPrefix)
+		return buildZshCommand(cfg)
 	case "bash":
-		return buildBashCommand(shellPath, baseEnv, pathPrefix)
+		return buildBashCommand(cfg)
 	default:
-		cmd := exec.Command(shellPath)
-		cmd.Env = addPromptPrefix(baseEnv)
+		cmd := exec.Command(cfg.shellPath)
+		cmd.Env = addPromptPrefix(cfg.baseEnv)
 		return cmd, nil, nil
 	}
 }
 
-func buildZshCommand(shellPath string, baseEnv []string, pathPrefix string) (*exec.Cmd, func(), error) {
+func buildZshCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	tmpDir, err := os.MkdirTemp("", "brewbox-zsh-*")
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating temporary zsh config dir: %w", err)
@@ -158,22 +212,28 @@ func buildZshCommand(shellPath string, baseEnv []string, pathPrefix string) (*ex
 		origRCFile := quoteShellArg(filepath.Join(sourceDir, ".zshrc"))
 		fmt.Fprintf(&zshrc, "if [ -f %s ]; then\n  . %s\nfi\n", origRCFile, origRCFile)
 	}
-	fmt.Fprintf(&zshrc, "export PATH=%s\"${PATH:+:$PATH}\"\n", quoteShellArg(pathPrefix))
+	zshrc.WriteString(cfg.pathLine)
 	zshrc.WriteString("case \"${PROMPT:-}\" in\n")
 	zshrc.WriteString("  \"[brewbox]\"*) ;;\n")
 	zshrc.WriteString("  *) PROMPT=\"[brewbox] ${PROMPT:-%# }\" ;;\n")
 	zshrc.WriteString("esac\n")
+	if cfg.initHook != "" {
+		zshrc.WriteString(cfg.initHook)
+		if !strings.HasSuffix(cfg.initHook, "\n") {
+			zshrc.WriteByte('\n')
+		}
+	}
 
 	if err := os.WriteFile(filepath.Join(tmpDir, ".zshrc"), []byte(zshrc.String()), 0o600); err != nil {
 		return nil, nil, fmt.Errorf("writing temporary .zshrc: %w", errors.Join(err, os.RemoveAll(tmpDir)))
 	}
 
-	cmd := exec.Command(shellPath)
-	cmd.Env = setEnvVar(baseEnv, "ZDOTDIR", tmpDir)
+	cmd := exec.Command(cfg.shellPath)
+	cmd.Env = setEnvVar(cfg.baseEnv, "ZDOTDIR", tmpDir)
 	return cmd, func() { os.RemoveAll(tmpDir) }, nil
 }
 
-func buildBashCommand(shellPath string, baseEnv []string, pathPrefix string) (*exec.Cmd, func(), error) {
+func buildBashCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	tmpFile, err := os.CreateTemp("", "brewbox-bash-*.rc")
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating temporary bash rcfile: %w", err)
@@ -185,11 +245,17 @@ func buildBashCommand(shellPath string, baseEnv []string, pathPrefix string) (*e
 		origRCFile := quoteShellArg(filepath.Join(home, ".bashrc"))
 		fmt.Fprintf(&rc, "if [ -f %s ]; then\n  . %s\nfi\n", origRCFile, origRCFile)
 	}
-	fmt.Fprintf(&rc, "export PATH=%s\"${PATH:+:$PATH}\"\n", quoteShellArg(pathPrefix))
+	rc.WriteString(cfg.pathLine)
 	rc.WriteString("case \"${PS1:-}\" in\n")
 	rc.WriteString("  \"[brewbox]\"*) ;;\n")
 	rc.WriteString("  *) PS1=\"[brewbox] ${PS1:-\\$ }\" ;;\n")
 	rc.WriteString("esac\n")
+	if cfg.initHook != "" {
+		rc.WriteString(cfg.initHook)
+		if !strings.HasSuffix(cfg.initHook, "\n") {
+			rc.WriteByte('\n')
+		}
+	}
 
 	if _, err := io.WriteString(tmpFile, rc.String()); err != nil {
 		return nil, nil, fmt.Errorf("writing temporary bash rcfile: %w", errors.Join(err, tmpFile.Close(), os.Remove(tmpPath)))
@@ -198,8 +264,8 @@ func buildBashCommand(shellPath string, baseEnv []string, pathPrefix string) (*e
 		return nil, nil, fmt.Errorf("closing temporary bash rcfile: %w", errors.Join(err, os.Remove(tmpPath)))
 	}
 
-	cmd := exec.Command(shellPath, "--rcfile", tmpPath)
-	cmd.Env = baseEnv
+	cmd := exec.Command(cfg.shellPath, "--rcfile", tmpPath)
+	cmd.Env = cfg.baseEnv
 	return cmd, func() { os.Remove(tmpPath) }, nil
 }
 

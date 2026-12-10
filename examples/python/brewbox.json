@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "name": "python-example",
+  "packages": {
+    "python@3.12": {
+      "source": "host"
+    },
+    "ripgrep": {
+      "source": "isolated"
+    },
+    "jq": {
+      "source": "isolated"
+    }
+  },
+  "env": {
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "scripts": {
+    "check": "python3.12 --version && rg --version && jq --version",
+    "venv": "python3.12 -m venv .venv && echo 'Created .venv'"
+  }
+}

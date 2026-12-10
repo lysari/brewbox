@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "name": "hybrid-example",
+  "mode": "strict",
+  "packages": {
+    "jq": {
+      "source": "isolated"
+    },
+    "ripgrep": {
+      "source": "isolated"
+    },
+    "git": {
+      "source": "host"
+    }
+  },
+  "env": {
+    "APP_ENV": "development",
+    "LOG_LEVEL": "info"
+  },
+  "scripts": {
+    "init_hook": "echo \"Loaded hybrid-example ($APP_ENV, mode: $BREWBOX_MODE)\"",
+    "check": "jq --version && rg --version && git --version"
+  }
+}

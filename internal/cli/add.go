@@ -132,6 +132,7 @@ func addPackage(dir string, opts addOptions, mgr packageManager, stdout io.Write
 	candidate := &manifest.Manifest{
 		Version:  m.Version,
 		Name:     m.Name,
+		Mode:     m.Mode,
 		Packages: map[string]manifest.Package{opts.name: pkg},
 	}
 	if err := candidate.Validate(); err != nil {
@@ -145,6 +146,11 @@ func addPackage(dir string, opts addOptions, mgr packageManager, stdout io.Write
 	m.Packages[opts.name] = pkg
 	if err := manifest.Save(manifestPath, m); err != nil {
 		return err
+	}
+	if m.EffectiveMode() == manifest.ModeStrict {
+		if err := mgr.SyncHostShims(context.Background(), m); err != nil {
+			return err
+		}
 	}
 
 	formula := prefix.FormulaName(opts.name, opts.version)

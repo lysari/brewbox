@@ -371,6 +371,12 @@ func TestAddIsolatedFreshAndAlreadyInstalled(t *testing.T) {
 			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
 				return []byte(hostCache + "\n"), nil
 			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "node@22"}) {
+				return []byte(""), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "node@22"}) {
+				return []byte(`{"formulae":[{"name":"node@22","bottle":{"stable":{"files":{"arm64_sequoia":{"cellar":":any"},"sequoia":{"cellar":":any"}}}}}]}`), nil
+			}
 			if cmd.Name == brewPath && slices.Equal(cmd.Args, []string{"list", "--formula", "node@22"}) {
 				if installed {
 					return []byte("node@22\n"), nil
@@ -746,6 +752,9 @@ func TestStreamedCommandErrorsDoNotDuplicateOutput(t *testing.T) {
 			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
 				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
 			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "badpkg"}) {
+				return []byte("Error: No available formula"), errors.New("exit status 1")
+			}
 			if cmd.Name == brewPath && slices.Equal(cmd.Args, []string{"list", "--formula", "badpkg"}) {
 				return []byte("Error: No such keg"), errors.New("exit status 1")
 			}
@@ -821,5 +830,672 @@ func TestExecRunnerRunStream(t *testing.T) {
 		Args: []string{"-c", "printf 'discarded\\n'"},
 	}, nil); err != nil {
 		t.Fatalf("RunStream(nil out) failed: %v", err)
+	}
+}
+
+func TestSyncHostShimsStrictAndRelaxed(t *testing.T) {
+	projectDir := t.TempDir()
+	kegBase := t.TempDir()
+
+	gitKeg := filepath.Join(kegBase, "git")
+	if err := os.MkdirAll(filepath.Join(gitKeg, "bin", "subdir"), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(gitKeg, "sbin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	gitBin := filepath.Join(gitKeg, "bin", "git")
+	if err := os.WriteFile(gitBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(git) failed: %v", err)
+	}
+	if err := os.Symlink(gitBin, filepath.Join(gitKeg, "bin", "git-alias")); err != nil {
+		t.Fatalf("Symlink(git-alias) failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitKeg, "bin", "README.txt"), []byte("doc\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(README) failed: %v", err)
+	}
+	gitDaemon := filepath.Join(gitKeg, "sbin", "git-daemon")
+	if err := os.WriteFile(gitDaemon, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(git-daemon) failed: %v", err)
+	}
+
+	rgKeg := filepath.Join(kegBase, "ripgrep")
+	if err := os.MkdirAll(filepath.Join(rgKeg, "bin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	rgBin := filepath.Join(rgKeg, "bin", "rg")
+	if err := os.WriteFile(rgBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(rg) failed: %v", err)
+	}
+
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--prefix", "git"}) {
+				return []byte(gitKeg + "\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--prefix", "ripgrep"}) {
+				return []byte(rgKeg + "\n"), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	strictManifest := &manifest.Manifest{
+		Version: manifest.CurrentVersion,
+		Mode:    manifest.ModeStrict,
+		Packages: map[string]manifest.Package{
+			"git":     {Source: manifest.SourceHost},
+			"ripgrep": {Source: manifest.SourceHost},
+			"jq":      {Source: manifest.SourceIsolated},
+		},
+	}
+
+	if err := p.SyncHostShims(context.Background(), strictManifest); err != nil {
+		t.Fatalf("SyncHostShims(strict) failed: %v", err)
+	}
+
+	shimsDir := p.HostShimsDir()
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "git"), gitBin)
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "git-alias"), filepath.Join(gitKeg, "bin", "git-alias"))
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "git-daemon"), gitDaemon)
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "rg"), rgBin)
+
+	if _, err := os.Lstat(filepath.Join(shimsDir, "README.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("non-executable README.txt should not be shimmed, lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(shimsDir, "subdir")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("directory subdir should not be shimmed, lstat err=%v", err)
+	}
+
+	// Removing ripgrep from the manifest and re-syncing must remove stale rg shim.
+	delete(strictManifest.Packages, "ripgrep")
+	if err := p.SyncHostShims(context.Background(), strictManifest); err != nil {
+		t.Fatalf("SyncHostShims(resync) failed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(shimsDir, "rg")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale shim rg should be removed on re-sync, lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(shimsDir, "git")); err != nil {
+		t.Errorf("remaining shim git missing after re-sync: %v", err)
+	}
+
+	// Switching to relaxed mode removes host-shims/ completely.
+	strictManifest.Mode = manifest.ModeRelaxed
+	if err := p.SyncHostShims(context.Background(), strictManifest); err != nil {
+		t.Fatalf("SyncHostShims(relaxed) failed: %v", err)
+	}
+	if _, err := os.Stat(shimsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("host-shims dir should be removed in relaxed mode, stat err=%v", err)
+	}
+}
+
+func TestEnvForModeStrictAndRelaxed(t *testing.T) {
+	projectDir := t.TempDir()
+	p := New(projectDir)
+
+	base := []string{
+		"HOME=/Users/dev",
+		"PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/bin",
+		EnvModeVar + "=relaxed",
+	}
+
+	strictEnv := p.EnvForMode(base, manifest.ModeStrict)
+	wantStrictPath := strings.Join([]string{
+		p.BinDir(),
+		p.SbinDir(),
+		p.HostShimsDir(),
+		"/usr/bin",
+		"/bin",
+	}, string(os.PathListSeparator))
+	if gotPath, ok := findEnvValue(strictEnv, "PATH"); !ok || gotPath != wantStrictPath {
+		t.Errorf("strict PATH = (%q, %v), want (%q, true)", gotPath, ok, wantStrictPath)
+	}
+	if gotMode, ok := findEnvValue(strictEnv, EnvModeVar); !ok || gotMode != manifest.ModeStrict {
+		t.Errorf("%s = (%q, %v), want (%q, true)", EnvModeVar, gotMode, ok, manifest.ModeStrict)
+	}
+
+	// Re-applying strict EnvForMode must remain deduplicated.
+	strictAgain := p.EnvForMode(strictEnv, manifest.ModeStrict)
+	if gotPath, _ := findEnvValue(strictAgain, "PATH"); gotPath != wantStrictPath {
+		t.Errorf("re-applied strict PATH = %q, want %q", gotPath, wantStrictPath)
+	}
+
+	// Strict mode falls back to macOS system dirs if no non-Homebrew dirs remain.
+	brewOnlyEnv := p.EnvForMode([]string{"PATH=/opt/homebrew/bin:/usr/local/bin"}, manifest.ModeStrict)
+	wantFallbackPath := strings.Join([]string{
+		p.BinDir(),
+		p.SbinDir(),
+		p.HostShimsDir(),
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	}, string(os.PathListSeparator))
+	if gotPath, _ := findEnvValue(brewOnlyEnv, "PATH"); gotPath != wantFallbackPath {
+		t.Errorf("strict fallback PATH = %q, want %q", gotPath, wantFallbackPath)
+	}
+
+	// Relaxed mode preserves global Homebrew dirs and sets BREWBOX_MODE=relaxed.
+	relaxedEnv := p.EnvForMode(base, manifest.ModeRelaxed)
+	wantRelaxedPath := strings.Join([]string{
+		p.BinDir(),
+		p.SbinDir(),
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/local/sbin",
+		"/usr/bin",
+		"/bin",
+		"/usr/bin",
+	}, string(os.PathListSeparator))
+	if gotPath, _ := findEnvValue(relaxedEnv, "PATH"); gotPath != wantRelaxedPath {
+		t.Errorf("relaxed PATH = %q, want %q", gotPath, wantRelaxedPath)
+	}
+	if gotMode, ok := findEnvValue(relaxedEnv, EnvModeVar); !ok || gotMode != manifest.ModeRelaxed {
+		t.Errorf("%s = (%q, %v), want (%q, true)", EnvModeVar, gotMode, ok, manifest.ModeRelaxed)
+	}
+}
+
+func assertSymlinkTarget(t *testing.T, linkPath, wantTarget string) {
+	t.Helper()
+	gotTarget, err := os.Readlink(linkPath)
+	if err != nil {
+		t.Fatalf("Readlink(%s) failed: %v", linkPath, err)
+	}
+	if gotTarget != wantTarget {
+		t.Errorf("shim %s -> %q, want %q", linkPath, gotTarget, wantTarget)
+	}
+}
+
+func assertHasHostQueryEnv(t *testing.T, cmd Command) {
+	t.Helper()
+	if !slices.Contains(cmd.Env, "HOMEBREW_NO_AUTO_UPDATE=1") || !slices.Contains(cmd.Env, "HOMEBREW_NO_ENV_HINTS=1") {
+		t.Errorf("command %v missing quiet host query env vars: %v", cmd.Args, cmd.Env)
+	}
+}
+
+func TestCheckRelocatabilityAllRelocatable(t *testing.T) {
+	projectDir := t.TempDir()
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "jq"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte("oniguruma\noniguruma\n\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "jq", "oniguruma"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte(`{
+					"formulae": [
+						{
+							"name": "jq",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": ":any"},
+										"sequoia": {"cellar": ":any"},
+										"x86_64_linux": {"cellar": "/home/linuxbrew/.linuxbrew/Cellar"}
+									}
+								}
+							}
+						},
+						{
+							"name": "oniguruma",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": ":any_skip_relocation"},
+										"sequoia": {"cellar": ":any_skip_relocation"}
+									}
+								}
+							}
+						}
+					]
+				}`), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	got, err := p.CheckRelocatability(context.Background(), "jq")
+	if err != nil {
+		t.Fatalf("CheckRelocatability failed: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("CheckRelocatability(jq) = %v, want empty", got)
+	}
+}
+
+func TestCheckRelocatabilityDirectNonRelocatable(t *testing.T) {
+	projectDir := t.TempDir()
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "git"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte("pcre2\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "git", "pcre2"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte(`{
+					"formulae": [
+						{
+							"name": "git",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": "/opt/homebrew/Cellar"},
+										"sequoia": {"cellar": "/usr/local/Cellar"}
+									}
+								}
+							}
+						},
+						{
+							"name": "pcre2",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": ":any"},
+										"sequoia": {"cellar": ":any"}
+									}
+								}
+							}
+						}
+					]
+				}`), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	got, err := p.CheckRelocatability(context.Background(), "git")
+	if err != nil {
+		t.Fatalf("CheckRelocatability failed: %v", err)
+	}
+	if !slices.Equal(got, []string{"git"}) {
+		t.Errorf("CheckRelocatability(git) = %v, want [git]", got)
+	}
+}
+
+func TestCheckRelocatabilityTransitiveAndOrdering(t *testing.T) {
+	projectDir := t.TempDir()
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "node@22"}) {
+				return []byte("openssl@3\nicu4c\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "node@22", "openssl@3", "icu4c"}) {
+				return []byte(`{
+					"formulae": [
+						{
+							"name": "node@22",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": ":any"},
+										"sequoia": {"cellar": ":any"}
+									}
+								}
+							}
+						},
+						{
+							"name": "openssl@3",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": "/opt/homebrew/Cellar"},
+										"sequoia": {"cellar": "/usr/local/Cellar"}
+									}
+								}
+							}
+						},
+						{
+							"name": "icu4c",
+							"bottle": {
+								"stable": {
+									"files": {
+										"arm64_sequoia": {"cellar": ":any_skip_relocation"},
+										"sequoia": {"cellar": ":any_skip_relocation"}
+									}
+								}
+							}
+						}
+					]
+				}`), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "mytool"}) {
+				return []byte("zlib-dep\na-dep\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "mytool", "zlib-dep", "a-dep"}) {
+				return []byte(`{
+					"formulae": [
+						{"name": "zlib-dep", "bottle": {}},
+						{"name": "mytool", "bottle": {"stable": {"files": {"arm64_sequoia": {"cellar": "/opt/homebrew/Cellar"}, "sequoia": {"cellar": "/usr/local/Cellar"}}}}},
+						{"name": "a-dep", "bottle": {"stable": {"files": {"x86_64_linux": {"cellar": ":any"}}}}}
+					]
+				}`), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	got, err := p.CheckRelocatability(context.Background(), "node@22")
+	if err != nil {
+		t.Fatalf("CheckRelocatability(node@22) failed: %v", err)
+	}
+	if !slices.Equal(got, []string{"openssl@3"}) {
+		t.Errorf("CheckRelocatability(node@22) = %v, want [openssl@3]", got)
+	}
+
+	gotOrdered, err := p.CheckRelocatability(context.Background(), "mytool")
+	if err != nil {
+		t.Fatalf("CheckRelocatability(mytool) failed: %v", err)
+	}
+	wantOrdered := []string{"mytool", "a-dep", "zlib-dep"}
+	if !slices.Equal(gotOrdered, wantOrdered) {
+		t.Errorf("CheckRelocatability(mytool) = %v, want %v", gotOrdered, wantOrdered)
+	}
+}
+
+func TestSelectMacOSBottleByArch(t *testing.T) {
+	files := map[string]brewBottleFile{
+		"arm64_sequoia": {Cellar: ":any"},
+		"sequoia":       {Cellar: "/usr/local/Cellar"},
+		"x86_64_linux":  {Cellar: ":any_skip_relocation"},
+	}
+	if b, ok := selectMacOSBottle(files, "arm64"); !ok || b.Cellar != ":any" {
+		t.Errorf("selectMacOSBottle(arm64) = (%+v, %v), want :any", b, ok)
+	}
+	if b, ok := selectMacOSBottle(files, "amd64"); !ok || b.Cellar != "/usr/local/Cellar" {
+		t.Errorf("selectMacOSBottle(amd64) = (%+v, %v), want /usr/local/Cellar", b, ok)
+	}
+
+	allOnly := map[string]brewBottleFile{
+		"all":          {Cellar: ":any_skip_relocation"},
+		"x86_64_linux": {Cellar: "/home/linuxbrew/.linuxbrew/Cellar"},
+	}
+	if b, ok := selectMacOSBottle(allOnly, "arm64"); !ok || b.Cellar != ":any_skip_relocation" {
+		t.Errorf("selectMacOSBottle(fallback arm64) = (%+v, %v), want :any_skip_relocation", b, ok)
+	}
+
+	linuxOnly := map[string]brewBottleFile{
+		"x86_64_linux": {Cellar: ":any"},
+	}
+	if _, ok := selectMacOSBottle(linuxOnly, "arm64"); ok {
+		t.Error("selectMacOSBottle(linuxOnly) = ok, want false")
+	}
+}
+
+func TestAddIsolatedWarnsBeforeInstall(t *testing.T) {
+	projectDir := t.TempDir()
+	brewPath := filepath.Join(projectDir, DirName, "bin", "brew")
+	if err := os.MkdirAll(filepath.Dir(brewPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(brewPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	var out bytes.Buffer
+	var sawWarningBeforeInstall bool
+
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "git"}) {
+				return []byte(""), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "git"}) {
+				return []byte(`{"formulae":[{"name":"git","bottle":{"stable":{"files":{"arm64_sequoia":{"cellar":"/opt/homebrew/Cellar"},"sequoia":{"cellar":"/usr/local/Cellar"}}}}}]}`), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "node@22"}) {
+				return []byte("openssl@3\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "node@22", "openssl@3"}) {
+				return []byte(`{"formulae":[{"name":"node@22","bottle":{"stable":{"files":{"arm64_sequoia":{"cellar":":any"},"sequoia":{"cellar":":any"}}}}},{"name":"openssl@3","bottle":{"stable":{"files":{"arm64_sequoia":{"cellar":"/opt/homebrew/Cellar"},"sequoia":{"cellar":"/usr/local/Cellar"}}}}}]}`), nil
+			}
+			if cmd.Name == brewPath && len(cmd.Args) == 3 && cmd.Args[0] == "list" {
+				return []byte("Error: No such keg"), errors.New("exit status 1")
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+		onStream: func(cmd Command, w io.Writer) error {
+			sawWarningBeforeInstall = strings.Contains(out.String(), "Warning:") && strings.Contains(out.String(), "Tip:")
+			_, err := io.WriteString(w, "==> Installing\n")
+			return err
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+
+	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceIsolated}, &out); err != nil {
+		t.Fatalf("Add(git) failed: %v", err)
+	}
+	if !sawWarningBeforeInstall {
+		t.Errorf("expected relocatability warning before brew install ran, output=%q", out.String())
+	}
+	if !strings.Contains(out.String(), "Warning: git has a non-relocatable bottle") {
+		t.Errorf("missing direct non-relocatable warning in output=%q", out.String())
+	}
+	if !strings.Contains(out.String(), "brewbox add git --host") {
+		t.Errorf("missing --host tip in output=%q", out.String())
+	}
+
+	out.Reset()
+	sawWarningBeforeInstall = false
+	if err := p.Add(context.Background(), "node", manifest.Package{Source: manifest.SourceIsolated, Version: "22"}, &out); err != nil {
+		t.Fatalf("Add(node@22) failed: %v", err)
+	}
+	if !sawWarningBeforeInstall {
+		t.Errorf("expected relocatability warning before brew install ran, output=%q", out.String())
+	}
+	if !strings.Contains(out.String(), "Warning: node@22 has a non-relocatable dependency (openssl@3)") {
+		t.Errorf("missing transitive dependency warning in output=%q", out.String())
+	}
+	if !strings.Contains(out.String(), "brewbox add node --version 22 --host") {
+		t.Errorf("missing versioned --host tip in output=%q", out.String())
+	}
+}
+
+func TestAddIsolatedProceedsWhenRelocatabilityCheckFails(t *testing.T) {
+	projectDir := t.TempDir()
+	brewPath := filepath.Join(projectDir, DirName, "bin", "brew")
+	if err := os.MkdirAll(filepath.Dir(brewPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(brewPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "jq"}) {
+				return []byte("Error: offline"), errors.New("exit status 1")
+			}
+			if cmd.Name == brewPath && slices.Equal(cmd.Args, []string{"list", "--formula", "jq"}) {
+				return []byte("Error: No such keg"), errors.New("exit status 1")
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+		onStream: func(cmd Command, out io.Writer) error {
+			if cmd.Name == brewPath && slices.Equal(cmd.Args, []string{"install", "--formula", "--yes", "jq"}) {
+				_, err := io.WriteString(out, "==> Pouring jq\n")
+				return err
+			}
+			t.Fatalf("unexpected RunStream command: %+v", cmd)
+			return nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	var out bytes.Buffer
+	if err := p.Add(context.Background(), "jq", manifest.Package{Source: manifest.SourceIsolated}, &out); err != nil {
+		t.Fatalf("Add(jq) failed when CheckRelocatability errored: %v", err)
+	}
+	if strings.Contains(out.String(), "Warning:") {
+		t.Errorf("unexpected warning when CheckRelocatability failed: %q", out.String())
+	}
+	if len(runner.streams) != 1 {
+		t.Fatalf("got %d RunStream calls, want 1", len(runner.streams))
+	}
+}
+
+func TestAddHostSkipsRelocatabilityCheck(t *testing.T) {
+	projectDir := t.TempDir()
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"list", "--formula", "git"}) {
+				return []byte("git\n"), nil
+			}
+			t.Fatalf("unexpected Run command (host Add must not call deps/info): %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	var out bytes.Buffer
+	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceHost}, &out); err != nil {
+		t.Fatalf("Add(host) failed: %v", err)
+	}
+	for _, cmd := range runner.runs {
+		if len(cmd.Args) > 0 && (cmd.Args[0] == "deps" || cmd.Args[0] == "info") {
+			t.Errorf("host Add unexpectedly called %v", cmd.Args)
+		}
+	}
+}
+
+func TestEnvForManifestInjectsOverridesAndKeepsAuthoritativeVars(t *testing.T) {
+	projectDir := t.TempDir()
+	p := New(projectDir)
+
+	base := []string{
+		"HOME=/Users/dev",
+		"APP_ENV=host",
+		"PATH=/opt/homebrew/bin:/usr/bin:/bin",
+		EnvActiveVar + "=0",
+		EnvRootVar + "=/other",
+		EnvModeVar + "=strict",
+	}
+
+	relaxed := &manifest.Manifest{
+		Version: manifest.CurrentVersion,
+		Mode:    manifest.ModeRelaxed,
+		Env: map[string]string{
+			"APP_ENV":    "dev",
+			"EXTRA_FLAG": "on",
+			"PATH":       "/evil/bin",
+			EnvActiveVar: "0",
+			EnvRootVar:   "/evil/root",
+			EnvModeVar:   manifest.ModeStrict,
+		},
+	}
+
+	gotRelaxed := p.EnvForManifest(base, relaxed)
+	if val, ok := findEnvValue(gotRelaxed, "APP_ENV"); !ok || val != "dev" {
+		t.Errorf("relaxed APP_ENV = (%q, %v), want (dev, true)", val, ok)
+	}
+	if slices.Contains(gotRelaxed, "APP_ENV=host") {
+		t.Errorf("relaxed env kept overridden APP_ENV=host: %v", gotRelaxed)
+	}
+	if val, ok := findEnvValue(gotRelaxed, "EXTRA_FLAG"); !ok || val != "on" {
+		t.Errorf("relaxed EXTRA_FLAG = (%q, %v), want (on, true)", val, ok)
+	}
+	if !slices.Contains(gotRelaxed, "HOME=/Users/dev") {
+		t.Errorf("relaxed env dropped HOME: %v", gotRelaxed)
+	}
+	wantRelaxedPath := strings.Join([]string{p.BinDir(), p.SbinDir(), "/opt/homebrew/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	if val, ok := findEnvValue(gotRelaxed, "PATH"); !ok || val != wantRelaxedPath {
+		t.Errorf("relaxed PATH = (%q, %v), want (%q, true)", val, ok, wantRelaxedPath)
+	}
+	if val, _ := findEnvValue(gotRelaxed, EnvActiveVar); val != "1" {
+		t.Errorf("relaxed %s = %q, want 1", EnvActiveVar, val)
+	}
+	if val, _ := findEnvValue(gotRelaxed, EnvRootVar); val != projectDir {
+		t.Errorf("relaxed %s = %q, want %q", EnvRootVar, val, projectDir)
+	}
+	if val, _ := findEnvValue(gotRelaxed, EnvModeVar); val != manifest.ModeRelaxed {
+		t.Errorf("relaxed %s = %q, want %q", EnvModeVar, val, manifest.ModeRelaxed)
+	}
+
+	strict := &manifest.Manifest{
+		Version: manifest.CurrentVersion,
+		Mode:    manifest.ModeStrict,
+		Env: map[string]string{
+			"APP_ENV":  "staging",
+			"PATH":     "/evil/bin",
+			EnvModeVar: manifest.ModeRelaxed,
+		},
+	}
+
+	gotStrict := p.EnvForManifest(base, strict)
+	if val, ok := findEnvValue(gotStrict, "APP_ENV"); !ok || val != "staging" {
+		t.Errorf("strict APP_ENV = (%q, %v), want (staging, true)", val, ok)
+	}
+	wantStrictPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	if val, ok := findEnvValue(gotStrict, "PATH"); !ok || val != wantStrictPath {
+		t.Errorf("strict PATH = (%q, %v), want (%q, true)", val, ok, wantStrictPath)
+	}
+	if val, _ := findEnvValue(gotStrict, EnvActiveVar); val != "1" {
+		t.Errorf("strict %s = %q, want 1", EnvActiveVar, val)
+	}
+	if val, _ := findEnvValue(gotStrict, EnvRootVar); val != projectDir {
+		t.Errorf("strict %s = %q, want %q", EnvRootVar, val, projectDir)
+	}
+	if val, _ := findEnvValue(gotStrict, EnvModeVar); val != manifest.ModeStrict {
+		t.Errorf("strict %s = %q, want %q", EnvModeVar, val, manifest.ModeStrict)
+	}
+
+	gotNil := p.EnvForManifest(base, nil)
+	if val, _ := findEnvValue(gotNil, EnvModeVar); val != manifest.ModeRelaxed {
+		t.Errorf("nil manifest %s = %q, want %q", EnvModeVar, val, manifest.ModeRelaxed)
 	}
 }

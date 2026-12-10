@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -16,12 +18,18 @@ const (
 
 	SourceIsolated = "isolated"
 	SourceHost     = "host"
+
+	ModeRelaxed = "relaxed"
+	ModeStrict  = "strict"
 )
 
 type Manifest struct {
 	Version  int                `json:"version"`
 	Name     string             `json:"name,omitempty"`
+	Mode     string             `json:"mode,omitempty"`
 	Packages map[string]Package `json:"packages"`
+	Env      map[string]string  `json:"env,omitempty"`
+	Scripts  map[string]string  `json:"scripts,omitempty"`
 }
 
 type Package struct {
@@ -35,6 +43,17 @@ func Default(name string) *Manifest {
 		Name:     name,
 		Packages: map[string]Package{},
 	}
+}
+
+func GlobalPath() (string, error) {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "brewbox", FileName), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolving home directory: %w", err)
+	}
+	return filepath.Join(home, ".config", "brewbox", FileName), nil
 }
 
 func Load(path string) (*Manifest, error) {
@@ -55,6 +74,64 @@ func Load(path string) (*Manifest, error) {
 		return nil, fmt.Errorf("validating manifest %s: %w", path, err)
 	}
 	return &m, nil
+}
+
+func LoadOptional(path string) (*Manifest, error) {
+	m, err := Load(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return m, nil
+}
+
+func Merge(base, override *Manifest) *Manifest {
+	if base == nil && override == nil {
+		return nil
+	}
+
+	merged := &Manifest{
+		Packages: map[string]Package{},
+	}
+	if base != nil {
+		merged.Version = base.Version
+		merged.Name = base.Name
+		merged.Mode = base.Mode
+		maps.Copy(merged.Packages, base.Packages)
+		if len(base.Env) > 0 {
+			merged.Env = maps.Clone(base.Env)
+		}
+		if len(base.Scripts) > 0 {
+			merged.Scripts = maps.Clone(base.Scripts)
+		}
+	}
+	if override != nil {
+		if override.Version != 0 {
+			merged.Version = override.Version
+		}
+		if override.Name != "" {
+			merged.Name = override.Name
+		}
+		if override.Mode != "" {
+			merged.Mode = override.Mode
+		}
+		maps.Copy(merged.Packages, override.Packages)
+		if len(override.Env) > 0 {
+			if merged.Env == nil {
+				merged.Env = map[string]string{}
+			}
+			maps.Copy(merged.Env, override.Env)
+		}
+		if len(override.Scripts) > 0 {
+			if merged.Scripts == nil {
+				merged.Scripts = map[string]string{}
+			}
+			maps.Copy(merged.Scripts, override.Scripts)
+		}
+	}
+	return merged
 }
 
 func Save(path string, m *Manifest) error {
@@ -79,12 +156,22 @@ func Save(path string, m *Manifest) error {
 	return nil
 }
 
+func (m *Manifest) EffectiveMode() string {
+	if m == nil || m.Mode == "" {
+		return ModeRelaxed
+	}
+	return m.Mode
+}
+
 func (m *Manifest) Validate() error {
 	if m == nil {
 		return errors.New("manifest is nil")
 	}
 	if m.Version != CurrentVersion {
 		return fmt.Errorf("unsupported manifest version %d (expected %d)", m.Version, CurrentVersion)
+	}
+	if m.Mode != "" && m.Mode != ModeRelaxed && m.Mode != ModeStrict {
+		return fmt.Errorf("invalid manifest mode %q (expected %q or %q)", m.Mode, ModeRelaxed, ModeStrict)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(m.Packages)) {
@@ -94,6 +181,24 @@ func (m *Manifest) Validate() error {
 		pkg := m.Packages[name]
 		if pkg.Source != SourceIsolated && pkg.Source != SourceHost {
 			return fmt.Errorf("package %q has invalid source %q (expected %q or %q)", name, pkg.Source, SourceIsolated, SourceHost)
+		}
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(m.Env)) {
+		if strings.TrimSpace(key) == "" {
+			return errors.New("env variable name cannot be empty")
+		}
+		if strings.Contains(key, "=") || strings.ContainsFunc(key, unicode.IsSpace) {
+			return fmt.Errorf("env variable name %q cannot contain '=' or whitespace", key)
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(m.Scripts)) {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("script name cannot be empty")
+		}
+		if strings.TrimSpace(m.Scripts[name]) == "" {
+			return fmt.Errorf("script %q command cannot be empty", name)
 		}
 	}
 	return nil

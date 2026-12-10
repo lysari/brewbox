@@ -99,6 +99,106 @@ func TestValidateErrors(t *testing.T) {
 	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{"   ": {Source: SourceHost}}}, "package name cannot be empty")
 	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{"jq": {Source: "global"}}}, "invalid source")
 	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{"jq": {}}}, "invalid source")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Mode: "paranoid", Packages: map[string]Package{}}, "invalid manifest mode")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"": "val"}}, "env variable name cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"   ": "val"}}, "env variable name cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"FOO=BAR": "val"}}, "cannot contain '=' or whitespace")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"FOO BAR": "val"}}, "cannot contain '=' or whitespace")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"": "echo hi"}}, "script name cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"  ": "echo hi"}}, "script name cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"test": ""}}, "command cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"test": " \t\n "}}, "command cannot be empty")
+}
+
+func TestSaveAndLoadEnvAndScriptsRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	want := Default("demo")
+	want.Env = map[string]string{
+		"APP_ENV":   "development",
+		"EMPTY_VAL": "",
+	}
+	want.Scripts = map[string]string{
+		"init_hook": "echo ready",
+		"test":      "go test ./...",
+	}
+
+	if err := Save(path, want); err != nil {
+		t.Fatalf("Save() failed: %v", err)
+	}
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+
+	if len(got.Env) != len(want.Env) {
+		t.Fatalf("len(Env) = %d, want %d", len(got.Env), len(want.Env))
+	}
+	for k, v := range want.Env {
+		if gotVal, ok := got.Env[k]; !ok || gotVal != v {
+			t.Errorf("Env[%q] = (%q, %v), want (%q, true)", k, gotVal, ok, v)
+		}
+	}
+
+	if len(got.Scripts) != len(want.Scripts) {
+		t.Fatalf("len(Scripts) = %d, want %d", len(got.Scripts), len(want.Scripts))
+	}
+	for k, v := range want.Scripts {
+		if gotVal, ok := got.Scripts[k]; !ok || gotVal != v {
+			t.Errorf("Scripts[%q] = (%q, %v), want (%q, true)", k, gotVal, ok, v)
+		}
+	}
+}
+
+func TestManifestMode(t *testing.T) {
+	var nilManifest *Manifest
+	if got := nilManifest.EffectiveMode(); got != ModeRelaxed {
+		t.Errorf("nil.EffectiveMode() = %q, want %q", got, ModeRelaxed)
+	}
+
+	omitted := Default("demo")
+	if omitted.Mode != "" {
+		t.Errorf("Default().Mode = %q, want empty", omitted.Mode)
+	}
+	if got := omitted.EffectiveMode(); got != ModeRelaxed {
+		t.Errorf("omitted.EffectiveMode() = %q, want %q", got, ModeRelaxed)
+	}
+
+	relaxedPath := filepath.Join(t.TempDir(), FileName)
+	relaxedWant := Default("demo")
+	relaxedWant.Mode = ModeRelaxed
+	if err := Save(relaxedPath, relaxedWant); err != nil {
+		t.Fatalf("Save(mode=relaxed) failed: %v", err)
+	}
+	relaxedGot, err := Load(relaxedPath)
+	if err != nil {
+		t.Fatalf("Load(mode=relaxed) failed: %v", err)
+	}
+	if relaxedGot.Mode != ModeRelaxed || relaxedGot.EffectiveMode() != ModeRelaxed {
+		t.Errorf("loaded mode = (%q, %q), want (%q, %q)", relaxedGot.Mode, relaxedGot.EffectiveMode(), ModeRelaxed, ModeRelaxed)
+	}
+
+	strictPath := filepath.Join(t.TempDir(), FileName)
+	strictWant := Default("demo")
+	strictWant.Mode = ModeStrict
+	if err := Save(strictPath, strictWant); err != nil {
+		t.Fatalf("Save(mode=strict) failed: %v", err)
+	}
+	strictGot, err := Load(strictPath)
+	if err != nil {
+		t.Fatalf("Load(mode=strict) failed: %v", err)
+	}
+	if strictGot.Mode != ModeStrict || strictGot.EffectiveMode() != ModeStrict {
+		t.Errorf("loaded mode = (%q, %q), want (%q, %q)", strictGot.Mode, strictGot.EffectiveMode(), ModeStrict, ModeStrict)
+	}
+
+	invalidPath := filepath.Join(t.TempDir(), FileName)
+	if err := os.WriteFile(invalidPath, []byte(`{"version": 1, "mode": "sandbox", "packages": {}}`), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if _, err := Load(invalidPath); err == nil || !strings.Contains(err.Error(), "invalid manifest mode") {
+		t.Fatalf("Load(invalid mode) error = %v, want invalid manifest mode error", err)
+	}
 }
 
 func TestLoadErrors(t *testing.T) {
@@ -123,4 +223,173 @@ func TestLoadErrors(t *testing.T) {
 	if _, err := Load(invalidSourcePath); err == nil || !strings.Contains(err.Error(), "invalid source") {
 		t.Fatalf("Load(invalid source) error = %v, want invalid source error", err)
 	}
+}
+
+func TestGlobalPath(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	got, err := GlobalPath()
+	if err != nil {
+		t.Fatalf("GlobalPath() with XDG_CONFIG_HOME failed: %v", err)
+	}
+	want := filepath.Join(xdgDir, "brewbox", FileName)
+	if got != want {
+		t.Errorf("GlobalPath() = %q, want %q", got, want)
+	}
+
+	homeDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", homeDir)
+	gotHome, err := GlobalPath()
+	if err != nil {
+		t.Fatalf("GlobalPath() without XDG_CONFIG_HOME failed: %v", err)
+	}
+	wantHome := filepath.Join(homeDir, ".config", "brewbox", FileName)
+	if gotHome != wantHome {
+		t.Errorf("GlobalPath() fallback = %q, want %q", gotHome, wantHome)
+	}
+}
+
+func TestLoadOptional(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), FileName)
+	m, err := LoadOptional(missingPath)
+	if err != nil || m != nil {
+		t.Fatalf("LoadOptional(missing) = (%+v, %v), want (nil, nil)", m, err)
+	}
+
+	validPath := filepath.Join(t.TempDir(), FileName)
+	want := Default("global-demo")
+	want.Packages["jq"] = Package{Source: SourceIsolated}
+	if err := Save(validPath, want); err != nil {
+		t.Fatalf("Save() failed: %v", err)
+	}
+	got, err := LoadOptional(validPath)
+	if err != nil {
+		t.Fatalf("LoadOptional(valid) failed: %v", err)
+	}
+	if got == nil || got.Name != "global-demo" || got.Packages["jq"] != (Package{Source: SourceIsolated}) {
+		t.Fatalf("LoadOptional(valid) = %+v, want %+v", got, want)
+	}
+
+	malformedPath := filepath.Join(t.TempDir(), FileName)
+	if err := os.WriteFile(malformedPath, []byte("{bad json"), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if _, err := LoadOptional(malformedPath); err == nil || !strings.Contains(err.Error(), "parsing manifest") {
+		t.Fatalf("LoadOptional(malformed) error = %v, want parsing error", err)
+	}
+}
+
+func TestMerge(t *testing.T) {
+	base := &Manifest{
+		Version: CurrentVersion,
+		Name:    "global",
+		Mode:    ModeStrict,
+		Packages: map[string]Package{
+			"jq":  {Source: SourceIsolated},
+			"git": {Source: SourceHost},
+		},
+		Env: map[string]string{
+			"SHARED":   "from-global",
+			"CONFLICT": "global-val",
+		},
+		Scripts: map[string]string{
+			"fmt":  "gofmt -w .",
+			"test": "echo global-test",
+		},
+	}
+	override := &Manifest{
+		Version: CurrentVersion,
+		Name:    "project-app",
+		Packages: map[string]Package{
+			"jq":   {Source: SourceHost},
+			"node": {Source: SourceIsolated, Version: "22"},
+		},
+		Env: map[string]string{
+			"CONFLICT": "project-val",
+			"LOCAL":    "1",
+		},
+		Scripts: map[string]string{
+			"test":  "go test ./...",
+			"build": "go build ./...",
+		},
+	}
+
+	merged := Merge(base, override)
+	if merged.Version != CurrentVersion || merged.Name != "project-app" {
+		t.Errorf("merged header = {Version:%d Name:%q}, want {Version:%d Name:%q}", merged.Version, merged.Name, CurrentVersion, "project-app")
+	}
+	if merged.Mode != ModeStrict {
+		t.Errorf("merged.Mode = %q, want %q (inherited from base when override is empty)", merged.Mode, ModeStrict)
+	}
+	if len(merged.Packages) != 3 ||
+		merged.Packages["jq"] != (Package{Source: SourceHost}) ||
+		merged.Packages["git"] != (Package{Source: SourceHost}) ||
+		merged.Packages["node"] != (Package{Source: SourceIsolated, Version: "22"}) {
+		t.Errorf("merged.Packages = %+v, unexpected entries", merged.Packages)
+	}
+	if merged.Env["SHARED"] != "from-global" || merged.Env["CONFLICT"] != "project-val" || merged.Env["LOCAL"] != "1" {
+		t.Errorf("merged.Env = %+v, unexpected entries", merged.Env)
+	}
+	if merged.Scripts["fmt"] != "gofmt -w ." || merged.Scripts["test"] != "go test ./..." || merged.Scripts["build"] != "go build ./..." {
+		t.Errorf("merged.Scripts = %+v, unexpected entries", merged.Scripts)
+	}
+
+	override.Mode = ModeRelaxed
+	modeMerged := Merge(base, override)
+	if modeMerged.Mode != ModeRelaxed {
+		t.Errorf("modeMerged.Mode = %q, want %q", modeMerged.Mode, ModeRelaxed)
+	}
+
+	merged.Packages["rg"] = Package{Source: SourceIsolated}
+	merged.Env["MUTATED"] = "yes"
+	merged.Scripts["mutated"] = "true"
+	if _, ok := base.Packages["rg"]; ok {
+		t.Errorf("base.Packages was mutated")
+	}
+	if _, ok := override.Packages["rg"]; ok {
+		t.Errorf("override.Packages was mutated")
+	}
+	if _, ok := base.Env["MUTATED"]; ok {
+		t.Errorf("base.Env was mutated")
+	}
+	if _, ok := override.Env["MUTATED"]; ok {
+		t.Errorf("override.Env was mutated")
+	}
+	if _, ok := base.Scripts["mutated"]; ok {
+		t.Errorf("base.Scripts was mutated")
+	}
+	if _, ok := override.Scripts["mutated"]; ok {
+		t.Errorf("override.Scripts was mutated")
+	}
+
+	nilBaseMerged := Merge(nil, override)
+	if nilBaseMerged == nil || nilBaseMerged.Name != "project-app" || nilBaseMerged.Packages["node"] != (Package{Source: SourceIsolated, Version: "22"}) {
+		t.Errorf("Merge(nil, override) = %+v, unexpected result", nilBaseMerged)
+	}
+	nilBaseMerged.Packages["extra"] = Package{Source: SourceHost}
+	if _, ok := override.Packages["extra"]; ok {
+		t.Errorf("Merge(nil, override) shared Packages map with override")
+	}
+}
+
+func assertExampleManifest(t *testing.T, dir, wantMode string) {
+	t.Helper()
+	path := filepath.Join("..", "..", "examples", dir, FileName)
+	m, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load(%s) failed: %v", path, err)
+	}
+	if m.EffectiveMode() != wantMode {
+		t.Errorf("%s EffectiveMode() = %q, want %q", path, m.EffectiveMode(), wantMode)
+	}
+	if len(m.Packages) == 0 {
+		t.Errorf("%s declared no packages", path)
+	}
+}
+
+func TestExampleManifestsLoad(t *testing.T) {
+	assertExampleManifest(t, "hybrid", ModeStrict)
+	assertExampleManifest(t, "node", ModeRelaxed)
+	assertExampleManifest(t, "python", ModeRelaxed)
 }

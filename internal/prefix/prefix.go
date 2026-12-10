@@ -3,6 +3,7 @@ package prefix
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -17,9 +19,11 @@ import (
 )
 
 const (
-	DirName      = ".brewbox"
-	EnvActiveVar = "BREWBOX_ACTIVE"
-	EnvRootVar   = "BREWBOX_ROOT"
+	DirName          = ".brewbox"
+	HostShimsDirName = "host-shims"
+	EnvActiveVar     = "BREWBOX_ACTIVE"
+	EnvRootVar       = "BREWBOX_ROOT"
+	EnvModeVar       = "BREWBOX_MODE"
 
 	appleSiliconBrewPath = "/opt/homebrew/bin/brew"
 	intelBrewPath        = "/usr/local/bin/brew"
@@ -92,20 +96,66 @@ func (p *Prefix) SbinDir() string {
 	return filepath.Join(p.Dir(), "sbin")
 }
 
+func (p *Prefix) HostShimsDir() string {
+	return filepath.Join(p.Dir(), HostShimsDirName)
+}
+
 func (p *Prefix) BrewPath() string {
 	return filepath.Join(p.BinDir(), "brew")
 }
 
 // Env returns a copy of baseEnv with the prefix bin/sbin directories prepended
-// to PATH (deduplicated) and BREWBOX_ACTIVE/BREWBOX_ROOT set for this project.
+// to PATH (deduplicated) and BREWBOX_ACTIVE/BREWBOX_ROOT/BREWBOX_MODE set for
+// relaxed mode.
 func (p *Prefix) Env(baseEnv []string) []string {
-	binDir := p.BinDir()
-	sbinDir := p.SbinDir()
-	cleanBin := filepath.Clean(binDir)
-	cleanSbin := filepath.Clean(sbinDir)
+	return p.EnvForMode(baseEnv, manifest.ModeRelaxed)
+}
+
+// EnvForManifest returns baseEnv with m.Env overrides applied (in sorted key
+// order) and prefix mode settings layered on top so PATH and BREWBOX_* remain
+// authoritative.
+func (p *Prefix) EnvForManifest(baseEnv []string, m *manifest.Manifest) []string {
+	if m == nil || len(m.Env) == 0 {
+		return p.EnvForMode(baseEnv, m.EffectiveMode())
+	}
+
+	overrides := make(map[string]string, len(m.Env))
+	for k, v := range m.Env {
+		switch k {
+		case "PATH", EnvActiveVar, EnvRootVar, EnvModeVar:
+			continue
+		default:
+			overrides[k] = v
+		}
+	}
+
+	merged := make([]string, 0, len(baseEnv)+len(overrides))
+	for _, entry := range baseEnv {
+		key, _, hasSep := strings.Cut(entry, "=")
+		if hasSep {
+			if _, overridden := overrides[key]; overridden {
+				continue
+			}
+		}
+		merged = append(merged, entry)
+	}
+	for _, key := range slices.Sorted(maps.Keys(overrides)) {
+		merged = append(merged, key+"="+overrides[key])
+	}
+
+	return p.EnvForMode(merged, m.EffectiveMode())
+}
+
+// EnvForMode returns a copy of baseEnv configured for the given manifest mode.
+// In strict mode, .brewbox/host-shims is added to PATH and global Homebrew bin
+// directories are stripped.
+func (p *Prefix) EnvForMode(baseEnv []string, mode string) []string {
+	if mode == "" {
+		mode = manifest.ModeRelaxed
+	}
 
 	var currentPath string
-	env := make([]string, 0, len(baseEnv)+3)
+	env := make([]string, 0, len(baseEnv)+4)
 	for _, entry := range baseEnv {
 		key, val, hasSep := strings.Cut(entry, "=")
 		if hasSep {
@@ -113,12 +163,68 @@ func (p *Prefix) Env(baseEnv []string) []string {
 			case "PATH":
 				currentPath = val
 				continue
-			case EnvActiveVar, EnvRootVar:
+			case EnvActiveVar, EnvRootVar, EnvModeVar:
 				continue
 			}
 		}
 		env = append(env, entry)
 	}
+
+	var pathEntries []string
+	if mode == manifest.ModeStrict {
+		pathEntries = p.buildStrictPath(currentPath)
+	} else {
+		pathEntries = p.buildRelaxedPath(currentPath)
+	}
+
+	return append(env,
+		"PATH="+strings.Join(pathEntries, string(os.PathListSeparator)),
+		EnvActiveVar+"=1",
+		EnvRootVar+"="+p.projectDir,
+		EnvModeVar+"="+mode,
+	)
+}
+
+func (p *Prefix) buildStrictPath(currentPath string) []string {
+	binDir := p.BinDir()
+	sbinDir := p.SbinDir()
+	hostShimsDir := p.HostShimsDir()
+	pathEntries := []string{binDir, sbinDir, hostShimsDir}
+	seen := map[string]bool{
+		filepath.Clean(binDir):       true,
+		filepath.Clean(sbinDir):      true,
+		filepath.Clean(hostShimsDir): true,
+	}
+
+	var remaining []string
+	if currentPath != "" {
+		for _, dir := range filepath.SplitList(currentPath) {
+			if dir == "" {
+				continue
+			}
+			cleaned := filepath.Clean(dir)
+			if seen[cleaned] {
+				continue
+			}
+			switch cleaned {
+			case "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin":
+				continue
+			}
+			seen[cleaned] = true
+			remaining = append(remaining, dir)
+		}
+	}
+	if len(remaining) == 0 {
+		remaining = []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+	}
+	return append(pathEntries, remaining...)
+}
+
+func (p *Prefix) buildRelaxedPath(currentPath string) []string {
+	binDir := p.BinDir()
+	sbinDir := p.SbinDir()
+	cleanBin := filepath.Clean(binDir)
+	cleanSbin := filepath.Clean(sbinDir)
 
 	pathEntries := []string{binDir, sbinDir}
 	if currentPath != "" {
@@ -133,12 +239,7 @@ func (p *Prefix) Env(baseEnv []string) []string {
 			pathEntries = append(pathEntries, dir)
 		}
 	}
-
-	return append(env,
-		"PATH="+strings.Join(pathEntries, string(os.PathListSeparator)),
-		EnvActiveVar+"=1",
-		EnvRootVar+"="+p.projectDir,
-	)
+	return pathEntries
 }
 
 // LookPath resolves name against the PATH in env rather than the parent
@@ -293,6 +394,88 @@ func (p *Prefix) Install(ctx context.Context, m *manifest.Manifest, out io.Write
 	if len(missingHost) > 0 {
 		return &MissingHostPackagesError{Packages: missingHost}
 	}
+	return p.SyncHostShims(ctx, m)
+}
+
+func (p *Prefix) SyncHostShims(ctx context.Context, m *manifest.Manifest) error {
+	if m == nil {
+		return errors.New("manifest is nil")
+	}
+
+	shimsDir := p.HostShimsDir()
+	if m.EffectiveMode() != manifest.ModeStrict {
+		if err := os.RemoveAll(shimsDir); err != nil {
+			return fmt.Errorf("removing %s: %w", shimsDir, err)
+		}
+		return nil
+	}
+
+	if err := os.RemoveAll(shimsDir); err != nil {
+		return fmt.Errorf("clearing %s: %w", shimsDir, err)
+	}
+	if err := os.MkdirAll(shimsDir, 0o755); err != nil {
+		return fmt.Errorf("creating %s: %w", shimsDir, err)
+	}
+
+	var hostFormulas []string
+	for _, name := range slices.Sorted(maps.Keys(m.Packages)) {
+		pkg := m.Packages[name]
+		if pkg.Source == manifest.SourceHost {
+			hostFormulas = append(hostFormulas, FormulaName(name, pkg.Version))
+		}
+	}
+	if len(hostFormulas) == 0 {
+		return nil
+	}
+
+	host, err := p.DetectHost(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, formula := range hostFormulas {
+		prefixOut, err := p.runner.Run(ctx, Command{
+			Name: host.BrewPath,
+			Args: []string{"--prefix", formula},
+		})
+		if err != nil {
+			return fmt.Errorf("querying host brew --prefix %s: %w", formula, err)
+		}
+		kegPrefix := strings.TrimSpace(string(prefixOut))
+		if kegPrefix == "" {
+			return fmt.Errorf("host brew --prefix %s returned empty path", formula)
+		}
+		if err := linkDirExecutables(filepath.Join(kegPrefix, "bin"), shimsDir); err != nil {
+			return err
+		}
+		if err := linkDirExecutables(filepath.Join(kegPrefix, "sbin"), shimsDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func linkDirExecutables(srcDir, shimsDir string) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("reading %s: %w", srcDir, err)
+	}
+	for _, entry := range entries {
+		target := filepath.Join(srcDir, entry.Name())
+		if isExecutableFile(target) != nil {
+			continue
+		}
+		linkPath := filepath.Join(shimsDir, entry.Name())
+		if _, err := os.Lstat(linkPath); err == nil {
+			continue
+		}
+		if err := os.Symlink(target, linkPath); err != nil {
+			return fmt.Errorf("symlinking host shim %s: %w", linkPath, err)
+		}
+	}
 	return nil
 }
 
@@ -304,6 +487,9 @@ func (p *Prefix) Add(ctx context.Context, name string, pkg manifest.Package, out
 	formula := FormulaName(name, pkg.Version)
 	switch pkg.Source {
 	case manifest.SourceIsolated:
+		if err := p.warnNonRelocatable(ctx, name, pkg, out); err != nil {
+			return err
+		}
 		return p.installIsolated(ctx, formula, out)
 	case manifest.SourceHost:
 		present, err := p.checkHostFormula(ctx, formula, out)
@@ -395,13 +581,23 @@ func (p *Prefix) installIsolated(ctx context.Context, formula string, out io.Wri
 		return ctx.Err()
 	}
 
-	if err := writeStatus(out, "Installing %s into %s/...\n", formula, DirName); err != nil {
+	installTarget := formula
+	if filepath.Base(formula) == formula && formula != "." && formula != ".." {
+		pinnedFormulaPath := filepath.Join(p.TapDir(), "Formula", formula+".rb")
+		if _, err := p.stat(pinnedFormulaPath); err == nil {
+			installTarget = PinnedTapName + "/" + formula
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("checking pinned formula %s: %w", pinnedFormulaPath, err)
+		}
+	}
+
+	if err := writeStatus(out, "Installing %s into %s/...\n", installTarget, DirName); err != nil {
 		return err
 	}
 
 	if err := p.runner.RunStream(ctx, Command{
 		Name: p.BrewPath(),
-		Args: []string{"install", "--formula", "--yes", formula},
+		Args: []string{"install", "--formula", "--yes", installTarget},
 		Env:  env,
 	}, out); err != nil {
 		return fmt.Errorf("installing isolated formula %s failed: %w", formula, err)
@@ -475,6 +671,217 @@ func buildBrewEnv(baseEnv []string, hostCache string) []string {
 		"HOMEBREW_NO_PATH_SHADOW_CHECK=1",
 		"HOMEBREW_NO_INSTALL_CLEANUP=1",
 	)
+}
+
+type brewInfoResponse struct {
+	Formulae []brewFormula `json:"formulae"`
+}
+
+type brewFormula struct {
+	Name     string       `json:"name"`
+	FullName string       `json:"full_name"`
+	Tap      string       `json:"tap"`
+	Versions brewVersions `json:"versions"`
+	Bottle   brewBottle   `json:"bottle"`
+}
+
+type brewVersions struct {
+	Stable string `json:"stable"`
+}
+
+type brewBottle struct {
+	Stable *brewBottleStable `json:"stable"`
+}
+
+type brewBottleStable struct {
+	Files map[string]brewBottleFile `json:"files"`
+}
+
+type brewBottleFile struct {
+	Cellar string `json:"cellar"`
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+}
+
+// CheckRelocatability inspects formula and its transitive dependencies via host
+// Homebrew and returns any formulas whose macOS bottle is non-relocatable,
+// with formula first (if non-relocatable) followed by sorted dependencies.
+func (p *Prefix) CheckRelocatability(ctx context.Context, formula string) ([]string, error) {
+	if strings.TrimSpace(formula) == "" {
+		return nil, errors.New("formula name cannot be empty")
+	}
+
+	host, err := p.DetectHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	env := buildHostQueryEnv(os.Environ())
+	formulas, err := p.collectFormulaTree(ctx, host.BrewPath, formula, env)
+	if err != nil {
+		return nil, err
+	}
+
+	infoArgs := append([]string{"info", "--json=v2"}, formulas...)
+	infoOut, err := p.runner.Run(ctx, Command{
+		Name: host.BrewPath,
+		Args: infoArgs,
+		Env:  env,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("querying formula info for %s: %w", formula, err)
+	}
+
+	var parsed brewInfoResponse
+	if err := json.Unmarshal(infoOut, &parsed); err != nil {
+		return nil, fmt.Errorf("parsing formula info for %s: %w", formula, err)
+	}
+
+	return findNonRelocatable(formula, parsed.Formulae, runtime.GOARCH), nil
+}
+
+func (p *Prefix) collectFormulaTree(ctx context.Context, brewPath, formula string, env []string) ([]string, error) {
+	depsOut, err := p.runner.Run(ctx, Command{
+		Name: brewPath,
+		Args: []string{"deps", formula},
+		Env:  env,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("querying dependencies for %s: %w", formula, err)
+	}
+
+	formulas := []string{formula}
+	seen := map[string]bool{formula: true}
+	for _, line := range strings.Split(string(depsOut), "\n") {
+		dep := strings.TrimSpace(line)
+		if dep == "" || seen[dep] {
+			continue
+		}
+		seen[dep] = true
+		formulas = append(formulas, dep)
+	}
+	return formulas, nil
+}
+
+func findNonRelocatable(target string, formulae []brewFormula, arch string) []string {
+	var targetBad bool
+	var badDeps []string
+	seenDep := make(map[string]bool)
+
+	for _, f := range formulae {
+		if isFormulaRelocatable(f, arch) {
+			continue
+		}
+		if f.Name == target {
+			targetBad = true
+			continue
+		}
+		if !seenDep[f.Name] {
+			seenDep[f.Name] = true
+			badDeps = append(badDeps, f.Name)
+		}
+	}
+	slices.Sort(badDeps)
+
+	var result []string
+	if targetBad {
+		result = append(result, target)
+	}
+	return append(result, badDeps...)
+}
+
+func isFormulaRelocatable(f brewFormula, arch string) bool {
+	if f.Bottle.Stable == nil || len(f.Bottle.Stable.Files) == 0 {
+		return false
+	}
+	bottle, ok := selectMacOSBottle(f.Bottle.Stable.Files, arch)
+	if !ok {
+		return false
+	}
+	return bottle.Cellar == ":any" || bottle.Cellar == ":any_skip_relocation"
+}
+
+func selectMacOSBottle(files map[string]brewBottleFile, arch string) (brewBottleFile, bool) {
+	key, ok := selectMacOSBottleKey(files, arch)
+	if !ok {
+		return brewBottleFile{}, false
+	}
+	return files[key], true
+}
+
+func selectMacOSBottleKey[T any](files map[string]T, arch string) (string, bool) {
+	var macKeys []string
+	for _, key := range slices.Sorted(maps.Keys(files)) {
+		if strings.HasSuffix(key, "_linux") {
+			continue
+		}
+		macKeys = append(macKeys, key)
+	}
+	if len(macKeys) == 0 {
+		return "", false
+	}
+
+	for _, key := range macKeys {
+		isArm := strings.HasPrefix(key, "arm64_")
+		if (arch == "arm64" && isArm) || (arch == "amd64" && !isArm) {
+			return key, true
+		}
+	}
+	return macKeys[0], true
+}
+
+func buildHostQueryEnv(baseEnv []string) []string {
+	env := make([]string, 0, len(baseEnv)+2)
+	for _, entry := range baseEnv {
+		key, _, hasSep := strings.Cut(entry, "=")
+		if hasSep && (key == "HOMEBREW_NO_AUTO_UPDATE" || key == "HOMEBREW_NO_ENV_HINTS") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"HOMEBREW_NO_AUTO_UPDATE=1",
+		"HOMEBREW_NO_ENV_HINTS=1",
+	)
+}
+
+func (p *Prefix) warnNonRelocatable(ctx context.Context, name string, pkg manifest.Package, out io.Writer) error {
+	formula := FormulaName(name, pkg.Version)
+	nonRelocatable, err := p.CheckRelocatability(ctx, formula)
+	if err != nil || len(nonRelocatable) == 0 {
+		return nil
+	}
+
+	direct := nonRelocatable[0] == formula
+	deps := nonRelocatable
+	if direct {
+		deps = nonRelocatable[1:]
+	}
+
+	var msg string
+	switch {
+	case direct && len(deps) == 0:
+		msg = fmt.Sprintf("Warning: %s has a non-relocatable bottle and may compile from source in %s/.\n", formula, DirName)
+	case direct && len(deps) == 1:
+		msg = fmt.Sprintf("Warning: %s and dependency (%s) have non-relocatable bottles and may compile from source in %s/.\n", formula, deps[0], DirName)
+	case direct:
+		msg = fmt.Sprintf("Warning: %s and dependencies (%s) have non-relocatable bottles and may compile from source in %s/.\n", formula, strings.Join(deps, ", "), DirName)
+	case len(deps) == 1:
+		msg = fmt.Sprintf("Warning: %s has a non-relocatable dependency (%s) and may compile from source in %s/.\n", formula, deps[0], DirName)
+	default:
+		msg = fmt.Sprintf("Warning: %s has non-relocatable dependencies (%s) and may compile from source in %s/.\n", formula, strings.Join(deps, ", "), DirName)
+	}
+
+	if err := writeStatus(out, "%s", msg); err != nil {
+		return err
+	}
+
+	hostCmd := "brewbox add " + name
+	if pkg.Version != "" {
+		hostCmd += " --version " + pkg.Version
+	}
+	hostCmd += " --host"
+	return writeStatus(out, "Tip: Use host Homebrew instead: %s\n", hostCmd)
 }
 
 func writeStatus(out io.Writer, format string, args ...any) error {
