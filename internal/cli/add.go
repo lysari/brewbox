@@ -13,21 +13,23 @@ import (
 	"brewbox/internal/prefix"
 )
 
-const addUsageText = `Usage: brewbox add <pkg> [--isolated|--host] [--version <v>]
+const addUsageText = `Usage: brewbox add <pkg> [--host|--isolated] [--version <v>] [--allow-source-build]
 
-Add a package to brewbox.json and install or verify it
+Add a package to brewbox.json and install it
 
 Flags:
-  --isolated         Install into .brewbox/ (default)
-  --host             Verify package on host Homebrew instead of isolating
-  --version <v>      Pin a Homebrew versioned formula (e.g. 22 for node@22)
-  -h, --help         Show help
+  --host                Install via host Homebrew and expose via .brewbox/host-shims/ (default)
+  --isolated            Install into project .brewbox/ prefix instead of host Homebrew
+  --version <v>         Pin a Homebrew versioned formula (e.g. 22 for node@22)
+  --allow-source-build  Allow compiling non-relocatable isolated formulas from source (requires --isolated)
+  -h, --help            Show help
 `
 
 type addOptions struct {
-	name    string
-	source  string
-	version string
+	name             string
+	source           string
+	version          string
+	allowSourceBuild bool
 }
 
 func runAdd(args []string, out outputStreams) int {
@@ -75,6 +77,8 @@ func parseAddArgs(args []string) (addOptions, bool, error) {
 			hasIsolated = true
 		case arg == "--host":
 			hasHost = true
+		case arg == "--allow-source-build":
+			opts.allowSourceBuild = true
 		case arg == "--version":
 			if i+1 >= len(args) {
 				return addOptions{}, false, errors.New("missing value for --version")
@@ -104,13 +108,19 @@ func parseAddArgs(args []string) (addOptions, bool, error) {
 	if hasIsolated && hasHost {
 		return addOptions{}, false, errors.New("cannot combine --isolated and --host")
 	}
+	if opts.allowSourceBuild && hasHost {
+		return addOptions{}, false, errors.New("--allow-source-build cannot be combined with --host")
+	}
+	if opts.allowSourceBuild && !hasIsolated {
+		return addOptions{}, false, errors.New("--allow-source-build requires --isolated")
+	}
 	if strings.TrimSpace(opts.name) == "" {
 		return addOptions{}, false, errors.New("missing package name")
 	}
 
-	opts.source = manifest.SourceIsolated
-	if hasHost {
-		opts.source = manifest.SourceHost
+	opts.source = manifest.SourceHost
+	if hasIsolated {
+		opts.source = manifest.SourceIsolated
 	}
 	return opts, false, nil
 }
@@ -139,7 +149,7 @@ func addPackage(dir string, opts addOptions, mgr packageManager, stdout io.Write
 		return err
 	}
 
-	if err := mgr.Add(context.Background(), opts.name, pkg, stdout); err != nil {
+	if err := mgr.Add(context.Background(), opts.name, pkg, opts.allowSourceBuild, stdout); err != nil {
 		return err
 	}
 
@@ -147,10 +157,12 @@ func addPackage(dir string, opts addOptions, mgr packageManager, stdout io.Write
 	if err := manifest.Save(manifestPath, m); err != nil {
 		return err
 	}
-	if m.EffectiveMode() == manifest.ModeStrict {
-		if err := mgr.SyncHostShims(context.Background(), m); err != nil {
-			return err
-		}
+	effective, err := loadEffectiveManifest(dir)
+	if err != nil {
+		return err
+	}
+	if err := mgr.SyncHostShims(context.Background(), effective); err != nil {
+		return err
 	}
 
 	formula := prefix.FormulaName(opts.name, opts.version)

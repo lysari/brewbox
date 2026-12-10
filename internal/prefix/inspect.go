@@ -30,6 +30,18 @@ type StatusReport struct {
 	DriftedIsolated []string
 }
 
+func (r *StatusReport) PrefixState() string {
+	if r.Bootstrapped {
+		return "bootstrapped"
+	}
+	for _, pkg := range r.Packages {
+		if pkg.Source == manifest.SourceIsolated {
+			return "not bootstrapped"
+		}
+	}
+	return "host-only"
+}
+
 type DoctorReport struct {
 	Host     *HostHomebrew
 	Status   *StatusReport
@@ -194,14 +206,13 @@ func (p *Prefix) collectDoctorFindings(ctx context.Context, report *DoctorReport
 		case manifest.SourceHost:
 			hasHostPackages = true
 			if report.Host != nil && !pkg.Installed {
-				report.Issues = append(report.Issues, fmt.Sprintf("host package %s is not installed (run \"brew install %s\")", pkg.Formula, pkg.Formula))
+				report.Issues = append(report.Issues, fmt.Sprintf("host package %s is not installed (run \"brewbox install\")", pkg.Formula))
 			}
 		}
 	}
 
-	missingStrictShims := status.Mode == manifest.ModeStrict && hasHostPackages && !status.HostShimsExist
-	if missingStrictShims {
-		report.Issues = append(report.Issues, fmt.Sprintf("strict mode has host packages but %s/%s is missing (run \"brewbox install\")", DirName, HostShimsDirName))
+	if hasHostPackages && !status.HostShimsExist {
+		report.Issues = append(report.Issues, fmt.Sprintf("host packages declared but %s/%s is missing (run \"brewbox install\")", DirName, HostShimsDirName))
 	}
 
 	if len(status.DriftedIsolated) > 0 {
@@ -222,7 +233,7 @@ func (p *Prefix) collectDoctorFindings(ctx context.Context, report *DoctorReport
 		if err != nil || len(nonRelocatable) == 0 {
 			continue
 		}
-		report.Warnings = append(report.Warnings, fmt.Sprintf("isolated package %s has non-relocatable bottle(s): %s (consider using --host)", pkg.Formula, strings.Join(nonRelocatable, ", ")))
+		report.Warnings = append(report.Warnings, fmt.Sprintf("isolated package %s has non-relocatable bottle(s): %s (consider switching to host source / omitting --isolated)", pkg.Formula, strings.Join(nonRelocatable, ", ")))
 	}
 	return nil
 }
@@ -242,12 +253,12 @@ func (p *Prefix) Clean(ctx context.Context, m *manifest.Manifest, reset bool, ou
 	brewInfo, err := p.stat(p.BrewPath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return writeStatus(out, "Nothing to clean (%s/ is not bootstrapped).\n", DirName)
+			return writeStatus(out, "Nothing to clean (no isolated prefix in %s/). Use --reset to remove %s/.\n", DirName, DirName)
 		}
 		return fmt.Errorf("checking %s: %w", p.BrewPath(), err)
 	}
 	if brewInfo.IsDir() {
-		return writeStatus(out, "Nothing to clean (%s/ is not bootstrapped).\n", DirName)
+		return writeStatus(out, "Nothing to clean (no isolated prefix in %s/). Use --reset to remove %s/.\n", DirName, DirName)
 	}
 
 	host, err := p.DetectHost(ctx)

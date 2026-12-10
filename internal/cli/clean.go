@@ -15,6 +15,7 @@ import (
 const cleanUsageText = `Usage: brewbox clean [--reset]
 
 Prune unused isolated packages and orphaned dependencies from .brewbox/
+(For host-only projects, use --reset to remove .brewbox/ and its host shims.)
 
 Flags:
   --reset     Remove .brewbox/ completely (recreate with "brewbox install")

@@ -6,10 +6,10 @@
       "source": "host"
     },
     "ripgrep": {
-      "source": "isolated"
+      "source": "host"
     },
     "jq": {
-      "source": "isolated"
+      "source": "host"
     }
   },
   "env": {

@@ -13,17 +13,23 @@ import (
 	"brewbox/internal/manifest"
 )
 
-const installUsageText = `Usage: brewbox install [--frozen]
+const installUsageText = `Usage: brewbox install [--frozen] [--allow-source-build]
 
-Reconcile .brewbox/ with brewbox.json and verify host packages
+Reconcile .brewbox/ and host Homebrew packages with brewbox.json
 
 Flags:
-  --frozen    Fail if brewbox.lock is missing or out of sync with brewbox.json
-  -h, --help  Show help
+  --frozen              Fail if brewbox.lock is missing or out of sync with brewbox.json
+  --allow-source-build  Allow compiling non-relocatable isolated formulas from source
+  -h, --help            Show help
 `
 
+type installOptions struct {
+	frozen           bool
+	allowSourceBuild bool
+}
+
 func runInstall(args []string, out outputStreams) int {
-	frozen, showHelp, err := parseInstallArgs(args)
+	opts, showHelp, err := parseInstallArgs(args)
 	if err != nil {
 		if _, writeErr := fmt.Fprintf(out.stderr, "brewbox install: %v\nRun 'brewbox install --help' for usage.\n", err); writeErr != nil {
 			return 1
@@ -45,10 +51,10 @@ func runInstall(args []string, out outputStreams) int {
 		return 1
 	}
 
-	if frozen {
-		err = installProjectFrozen(dir, out.stdout)
+	if opts.frozen {
+		err = installProjectFrozen(dir, opts.allowSourceBuild, out.stdout)
 	} else {
-		err = installProject(dir, out.stdout)
+		err = installProject(dir, opts.allowSourceBuild, out.stdout)
 	}
 	if err != nil {
 		if _, writeErr := fmt.Fprintf(out.stderr, "brewbox install: %v\n", err); writeErr != nil {
@@ -59,24 +65,26 @@ func runInstall(args []string, out outputStreams) int {
 	return 0
 }
 
-func parseInstallArgs(args []string) (bool, bool, error) {
-	var frozen bool
+func parseInstallArgs(args []string) (installOptions, bool, error) {
+	var opts installOptions
 	for _, arg := range args {
 		switch {
 		case arg == "-h" || arg == "--help":
-			return false, true, nil
+			return installOptions{}, true, nil
 		case arg == "--frozen":
-			frozen = true
+			opts.frozen = true
+		case arg == "--allow-source-build":
+			opts.allowSourceBuild = true
 		case strings.HasPrefix(arg, "-"):
-			return false, false, fmt.Errorf("unknown flag %q", arg)
+			return installOptions{}, false, fmt.Errorf("unknown flag %q", arg)
 		default:
-			return false, false, fmt.Errorf("unexpected argument %q", arg)
+			return installOptions{}, false, fmt.Errorf("unexpected argument %q", arg)
 		}
 	}
-	return frozen, false, nil
+	return opts, false, nil
 }
 
-func installProject(dir string, stdout io.Writer) error {
+func installProject(dir string, allowSourceBuild bool, stdout io.Writer) error {
 	m, err := loadEffectiveManifest(dir)
 	if err != nil {
 		return err
@@ -89,7 +97,7 @@ func installProject(dir string, stdout io.Writer) error {
 		if _, err := fmt.Fprintf(stdout, "No packages declared in %s.\n", manifest.FileName); err != nil {
 			return err
 		}
-	} else if err := installer.Install(ctx, m, stdout); err != nil {
+	} else if err := installer.Install(ctx, m, allowSourceBuild, stdout); err != nil {
 		return err
 	}
 
@@ -111,7 +119,7 @@ func installProject(dir string, stdout io.Writer) error {
 	return nil
 }
 
-func installProjectFrozen(dir string, stdout io.Writer) error {
+func installProjectFrozen(dir string, allowSourceBuild bool, stdout io.Writer) error {
 	m, err := loadEffectiveManifest(dir)
 	if err != nil {
 		return err
@@ -140,7 +148,7 @@ func installProjectFrozen(dir string, stdout io.Writer) error {
 	if err := installer.VerifyLockedBottles(ctx, lf); err != nil {
 		return err
 	}
-	if err := installer.Install(ctx, m, stdout); err != nil {
+	if err := installer.Install(ctx, m, allowSourceBuild, stdout); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(stdout, "All packages reconciled.\n"); err != nil {

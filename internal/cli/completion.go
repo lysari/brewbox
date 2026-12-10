@@ -95,10 +95,10 @@ _brewbox() {
   local -a commands
   commands=(
     'init:Create brewbox.json, initialize .brewbox/, and update .gitignore'
-    'add:Add a package to brewbox.json and install or verify it'
+    'add:Add a package to brewbox.json and install it'
     'pin:Extract and pin an exact formula version into .brewbox/tap/'
-    'remove:Remove a package from brewbox.json and uninstall if isolated'
-    'install:Reconcile .brewbox/ with brewbox.json and verify host packages'
+    'remove:Remove a package from brewbox.json and its shim (or uninstall if isolated)'
+    'install:Reconcile .brewbox/ and host Homebrew packages with brewbox.json'
     'update:Upgrade isolated packages in .brewbox/ and refresh brewbox.lock'
     'shell:Start an interactive subshell with the project environment'
     'shellenv:Print POSIX shell export commands for the project environment'
@@ -106,8 +106,8 @@ _brewbox() {
     'generate:Generate integration files for tools like direnv'
     'import:Import Homebrew formulas from a Brewfile into brewbox.json'
     'export:Export brewbox.json packages to a Brewfile'
-    'status:Show active prefix, mode, declared packages, and drift'
-    'doctor:Diagnose host Homebrew, prefix health, and relocatability'
+    'status:Show active prefix, mode, shims, declared packages, and drift'
+    'doctor:Diagnose host Homebrew, shims, prefix health, and relocatability'
     'clean:Prune unused isolated packages or reset .brewbox/'
     'global:Manage user-wide default packages and config'
     'completion:Generate shell completion scripts for zsh, bash, or fish'
@@ -127,9 +127,10 @@ _brewbox() {
       case "$words[1]" in
         add)
           _arguments \
-            '(--host)--isolated[Install into .brewbox/ (default)]' \
-            '(--isolated)--host[Verify package on host Homebrew instead of isolating]' \
+            '(--isolated)--host[Install via host Homebrew and expose via .brewbox/host-shims/ (default)]' \
+            '(--host)--isolated[Install into project .brewbox/ prefix instead of host Homebrew]' \
             '--version[Pin a Homebrew versioned formula]:version:' \
+            '--allow-source-build[Allow compiling non-relocatable isolated formulas from source]' \
             '(-h --help)'{-h,--help}'[Show help]' \
             '1:package:'
           ;;
@@ -170,6 +171,7 @@ _brewbox() {
         install)
           _arguments \
             '--frozen[Fail if brewbox.lock is missing or out of sync with brewbox.json]' \
+            '--allow-source-build[Allow compiling non-relocatable isolated formulas from source]' \
             '(-h --help)'{-h,--help}'[Show help]'
           ;;
         update)
@@ -192,8 +194,8 @@ _brewbox() {
           ;;
         import)
           _arguments \
-            '(--host)--isolated[Mark imported packages as isolated (default)]' \
-            '(--isolated)--host[Mark imported packages as host packages]' \
+            '(--isolated)--host[Mark imported packages as host packages (default)]' \
+            '(--host)--isolated[Mark imported packages as isolated packages]' \
             '(-h --help)'{-h,--help}'[Show help]' \
             '1:Brewfile:_files'
           ;;
@@ -224,8 +226,8 @@ _brewbox() {
               case "$words[1]" in
                 add)
                   _arguments \
-                    '(--host)--isolated[Install into project .brewbox/ (default)]' \
-                    '(--isolated)--host[Verify package on host Homebrew instead of isolating]' \
+                    '(--isolated)--host[Use host Homebrew and expose via .brewbox/host-shims/ (default)]' \
+                    '(--host)--isolated[Install into project .brewbox/ prefix instead of host Homebrew]' \
                     '--version[Pin a Homebrew versioned formula]:version:' \
                     '(-h --help)'{-h,--help}'[Show help]' \
                     '1:package:'
@@ -286,7 +288,7 @@ const bashCompletionScript = `_brewbox_completions() {
         return 0
       fi
       if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--isolated --host --version -h --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--host --isolated --version --allow-source-build -h --help" -- "$cur") )
       fi
       ;;
     clean)
@@ -301,7 +303,7 @@ const bashCompletionScript = `_brewbox_completions() {
       ;;
     install)
       if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--frozen -h --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--frozen --allow-source-build -h --help" -- "$cur") )
       fi
       ;;
     generate)
@@ -313,7 +315,7 @@ const bashCompletionScript = `_brewbox_completions() {
       ;;
     import)
       if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "--isolated --host -h --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "--host --isolated -h --help" -- "$cur") )
       else
         COMPREPLY=( $(compgen -f -- "$cur") )
       fi
@@ -342,7 +344,7 @@ const bashCompletionScript = `_brewbox_completions() {
             return 0
           fi
           if [[ "$cur" == -* ]]; then
-            COMPREPLY=( $(compgen -W "--isolated --host --version -h --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--host --isolated --version -h --help" -- "$cur") )
           fi
           ;;
         init|remove|list|path)
@@ -369,10 +371,10 @@ complete -c brewbox -n '__fish_use_subcommand' -s h -l help -d 'Show help'
 complete -c brewbox -n '__fish_use_subcommand' -s v -l version -d 'Show version'
 
 complete -c brewbox -n '__fish_use_subcommand' -a init -d 'Create brewbox.json, initialize .brewbox/, and update .gitignore'
-complete -c brewbox -n '__fish_use_subcommand' -a add -d 'Add a package to brewbox.json and install or verify it'
+complete -c brewbox -n '__fish_use_subcommand' -a add -d 'Add a package to brewbox.json and install it'
 complete -c brewbox -n '__fish_use_subcommand' -a pin -d 'Extract and pin an exact formula version into .brewbox/tap/'
-complete -c brewbox -n '__fish_use_subcommand' -a remove -d 'Remove a package from brewbox.json and uninstall if isolated'
-complete -c brewbox -n '__fish_use_subcommand' -a install -d 'Reconcile .brewbox/ with brewbox.json and verify host packages'
+complete -c brewbox -n '__fish_use_subcommand' -a remove -d 'Remove a package from brewbox.json and its shim (or uninstall if isolated)'
+complete -c brewbox -n '__fish_use_subcommand' -a install -d 'Reconcile .brewbox/ and host Homebrew packages with brewbox.json'
 complete -c brewbox -n '__fish_use_subcommand' -a update -d 'Upgrade isolated packages in .brewbox/ and refresh brewbox.lock'
 complete -c brewbox -n '__fish_use_subcommand' -a shell -d 'Start an interactive subshell with the project environment'
 complete -c brewbox -n '__fish_use_subcommand' -a shellenv -d 'Print POSIX shell export commands for the project environment'
@@ -380,15 +382,16 @@ complete -c brewbox -n '__fish_use_subcommand' -a run -d 'Run a single command i
 complete -c brewbox -n '__fish_use_subcommand' -a generate -d 'Generate integration files for tools like direnv'
 complete -c brewbox -n '__fish_use_subcommand' -a import -d 'Import Homebrew formulas from a Brewfile into brewbox.json'
 complete -c brewbox -n '__fish_use_subcommand' -a export -d 'Export brewbox.json packages to a Brewfile'
-complete -c brewbox -n '__fish_use_subcommand' -a status -d 'Show active prefix, mode, declared packages, and drift'
-complete -c brewbox -n '__fish_use_subcommand' -a doctor -d 'Diagnose host Homebrew, prefix health, and relocatability'
+complete -c brewbox -n '__fish_use_subcommand' -a status -d 'Show active prefix, mode, shims, declared packages, and drift'
+complete -c brewbox -n '__fish_use_subcommand' -a doctor -d 'Diagnose host Homebrew, shims, prefix health, and relocatability'
 complete -c brewbox -n '__fish_use_subcommand' -a clean -d 'Prune unused isolated packages or reset .brewbox/'
 complete -c brewbox -n '__fish_use_subcommand' -a global -d 'Manage user-wide default packages and config'
 complete -c brewbox -n '__fish_use_subcommand' -a completion -d 'Generate shell completion scripts for zsh, bash, or fish'
 
-complete -c brewbox -n '__fish_seen_subcommand_from add' -l isolated -d 'Install into .brewbox/ (default)'
-complete -c brewbox -n '__fish_seen_subcommand_from add' -l host -d 'Verify package on host Homebrew instead of isolating'
+complete -c brewbox -n '__fish_seen_subcommand_from add' -l host -d 'Install via host Homebrew and expose via .brewbox/host-shims/ (default)'
+complete -c brewbox -n '__fish_seen_subcommand_from add' -l isolated -d 'Install into project .brewbox/ prefix instead of host Homebrew'
 complete -c brewbox -n '__fish_seen_subcommand_from add' -l version -r -d 'Pin a Homebrew versioned formula'
+complete -c brewbox -n '__fish_seen_subcommand_from add' -l allow-source-build -d 'Allow compiling non-relocatable isolated formulas from source'
 complete -c brewbox -n '__fish_seen_subcommand_from add' -s h -l help -d 'Show help'
 
 complete -c brewbox -n '__fish_seen_subcommand_from clean' -l reset -d 'Remove .brewbox/ completely'
@@ -400,14 +403,15 @@ complete -c brewbox -n '__fish_seen_subcommand_from completion; and not __fish_s
 complete -c brewbox -n '__fish_seen_subcommand_from completion' -s h -l help -d 'Show help'
 
 complete -c brewbox -n '__fish_seen_subcommand_from install' -l frozen -d 'Fail if brewbox.lock is missing or out of sync with brewbox.json'
+complete -c brewbox -n '__fish_seen_subcommand_from install' -l allow-source-build -d 'Allow compiling non-relocatable isolated formulas from source'
 complete -c brewbox -n '__fish_seen_subcommand_from install' -s h -l help -d 'Show help'
 
 complete -c brewbox -n '__fish_seen_subcommand_from generate; and not __fish_seen_subcommand_from direnv' -a direnv -d 'Generate a .envrc file for direnv'
 complete -c brewbox -n '__fish_seen_subcommand_from generate' -l force -d 'Overwrite an existing generated file'
 complete -c brewbox -n '__fish_seen_subcommand_from generate' -s h -l help -d 'Show help'
 
-complete -c brewbox -n '__fish_seen_subcommand_from import' -l isolated -d 'Mark imported packages as isolated (default)'
-complete -c brewbox -n '__fish_seen_subcommand_from import' -l host -d 'Mark imported packages as host packages'
+complete -c brewbox -n '__fish_seen_subcommand_from import' -l host -d 'Mark imported packages as host packages (default)'
+complete -c brewbox -n '__fish_seen_subcommand_from import' -l isolated -d 'Mark imported packages as isolated packages'
 complete -c brewbox -n '__fish_seen_subcommand_from import' -s h -l help -d 'Show help'
 
 complete -c brewbox -n '__fish_seen_subcommand_from export' -l brewfile -d 'Export in Homebrew Brewfile format'
@@ -419,8 +423,8 @@ complete -c brewbox -n '__fish_seen_subcommand_from global; and not __fish_seen_
 complete -c brewbox -n '__fish_seen_subcommand_from global; and not __fish_seen_subcommand_from init add remove list path' -a remove -d 'Remove a package from the global brewbox.json'
 complete -c brewbox -n '__fish_seen_subcommand_from global; and not __fish_seen_subcommand_from init add remove list path' -a list -d 'Show the global config path and declared defaults'
 complete -c brewbox -n '__fish_seen_subcommand_from global; and not __fish_seen_subcommand_from init add remove list path' -a path -d 'Print the resolved global config path'
-complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subcommand_from add' -l isolated -d 'Install into project .brewbox/ (default)'
-complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subcommand_from add' -l host -d 'Verify package on host Homebrew instead of isolating'
+complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subcommand_from add' -l host -d 'Use host Homebrew and expose via .brewbox/host-shims/ (default)'
+complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subcommand_from add' -l isolated -d 'Install into project .brewbox/ prefix instead of host Homebrew'
 complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subcommand_from add' -l version -r -d 'Pin a Homebrew versioned formula'
 complete -c brewbox -n '__fish_seen_subcommand_from global' -s h -l help -d 'Show help'
 

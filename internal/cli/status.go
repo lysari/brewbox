@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"brewbox/internal/manifest"
 	"brewbox/internal/prefix"
@@ -12,7 +13,7 @@ import (
 
 const statusUsageText = `Usage: brewbox status
 
-Show active prefix, mode, declared packages, and drifted isolated packages
+Show active prefix, mode, shims, declared packages, and drifted isolated packages
 
 Flags:
   -h, --help  Show help
@@ -65,16 +66,14 @@ func runStatus(args []string, out outputStreams) int {
 }
 
 func writeStatusReport(w io.Writer, report *prefix.StatusReport) error {
-	prefixState := "not bootstrapped"
-	if report.Bootstrapped {
-		prefixState = "bootstrapped"
-	}
-
-	if _, err := fmt.Fprintf(w, "Project: %s\nPrefix:  %s (%s)\nMode:    %s\n", report.ProjectDir, report.PrefixDir, prefixState, report.Mode); err != nil {
+	if _, err := fmt.Fprintf(w, "Project: %s\nPrefix:  %s (%s)\nMode:    %s\n", report.ProjectDir, report.PrefixDir, report.PrefixState(), report.Mode); err != nil {
 		return err
 	}
 
-	if report.Mode == manifest.ModeStrict || report.HostShimsExist {
+	hasHostPackages := slices.ContainsFunc(report.Packages, func(pkg prefix.PackageStatus) bool {
+		return pkg.Source == manifest.SourceHost
+	})
+	if report.Mode == manifest.ModeStrict || report.HostShimsExist || hasHostPackages {
 		shimsState := "missing"
 		if report.HostShimsExist {
 			shimsState = "present"

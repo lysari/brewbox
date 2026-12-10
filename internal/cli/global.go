@@ -37,13 +37,13 @@ Flags:
   -h, --help  Show help
 `
 
-const globalAddUsageText = `Usage: brewbox global add <pkg> [--isolated|--host] [--version <v>]
+const globalAddUsageText = `Usage: brewbox global add <pkg> [--host|--isolated] [--version <v>]
 
 Add a package to the global brewbox.json
 
 Flags:
-  --isolated         Install into project .brewbox/ (default)
-  --host             Verify package on host Homebrew instead of isolating
+  --host             Use host Homebrew and expose via .brewbox/host-shims/ (default)
+  --isolated         Install into project .brewbox/ prefix instead of host Homebrew
   --version <v>      Pin a Homebrew versioned formula (e.g. 22 for node@22)
   -h, --help         Show help
 `
@@ -169,8 +169,20 @@ func initGlobalConfig(stdout io.Writer) error {
 	return nil
 }
 
+func parseGlobalAddArgs(args []string) (addOptions, bool, error) {
+	for _, arg := range args {
+		if arg == "-h" || arg == "--help" {
+			return addOptions{}, true, nil
+		}
+		if arg == "--allow-source-build" {
+			return addOptions{}, false, errors.New("--allow-source-build is not supported for global add")
+		}
+	}
+	return parseAddArgs(args)
+}
+
 func runGlobalAdd(args []string, out outputStreams) int {
-	opts, showHelp, err := parseAddArgs(args)
+	opts, showHelp, err := parseGlobalAddArgs(args)
 	if err != nil {
 		if _, writeErr := fmt.Fprintf(out.stderr, "brewbox global add: %v\nRun 'brewbox global add --help' for usage.\n", err); writeErr != nil {
 			return 1
@@ -331,7 +343,7 @@ func writeGlobalList(w io.Writer) error {
 	if err := writeGlobalKeyValues(w, "Env", m.Env, "="); err != nil {
 		return err
 	}
-	return writeGlobalKeyValues(w, "Scripts", m.Scripts, ": ")
+	return writeGlobalScripts(w, m.Scripts)
 }
 
 func writeGlobalPackages(w io.Writer, pkgs map[string]manifest.Package) error {
@@ -362,6 +374,22 @@ func writeGlobalKeyValues(w io.Writer, header string, entries map[string]string,
 	}
 	for _, key := range slices.Sorted(maps.Keys(entries)) {
 		if _, err := fmt.Fprintf(w, "  %s%s%s\n", key, sep, entries[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeGlobalScripts(w io.Writer, scripts map[string]manifest.Script) error {
+	if _, err := io.WriteString(w, "Scripts:\n"); err != nil {
+		return err
+	}
+	if len(scripts) == 0 {
+		_, err := io.WriteString(w, "  (none)\n")
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(scripts)) {
+		if _, err := fmt.Fprintf(w, "  %s: %s\n", key, scripts[key].String()); err != nil {
 			return err
 		}
 	}

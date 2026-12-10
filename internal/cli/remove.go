@@ -15,7 +15,8 @@ import (
 
 const removeUsageText = `Usage: brewbox remove <pkg>
 
-Remove a package from brewbox.json and uninstall if isolated
+Remove a package from brewbox.json, remove its host shim, or uninstall if isolated
+(Host Homebrew packages are left installed on the host.)
 
 Flags:
   -h, --help  Show help
@@ -98,10 +99,12 @@ func removePackage(dir, name string, mgr packageManager, stdout io.Writer) error
 	if err := manifest.Save(manifestPath, m); err != nil {
 		return err
 	}
-	if m.EffectiveMode() == manifest.ModeStrict {
-		if err := mgr.SyncHostShims(context.Background(), m); err != nil {
-			return err
-		}
+	effective, err := loadEffectiveManifest(dir)
+	if err != nil {
+		return err
+	}
+	if err := mgr.SyncHostShims(context.Background(), effective); err != nil {
+		return err
 	}
 
 	formula := prefix.FormulaName(name, pkg.Version)

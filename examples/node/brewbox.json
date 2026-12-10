@@ -3,11 +3,11 @@
   "name": "node-example",
   "packages": {
     "node": {
-      "source": "isolated",
+      "source": "host",
       "version": "22"
     },
     "jq": {
-      "source": "isolated"
+      "source": "host"
     },
     "git": {
       "source": "host"

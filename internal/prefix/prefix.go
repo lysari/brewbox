@@ -47,17 +47,33 @@ type HostHomebrew struct {
 	Cache      string
 }
 
-type MissingHostPackagesError struct {
-	Packages []string
+type NonRelocatableFormulaError struct {
+	Formula        string
+	NonRelocatable []string
 }
 
-func (e *MissingHostPackagesError) Error() string {
-	var b strings.Builder
-	b.WriteString("missing host packages:")
-	for _, pkg := range e.Packages {
-		fmt.Fprintf(&b, "\n  - %s (run: brew install %s)", pkg, pkg)
+func (e *NonRelocatableFormulaError) Error() string {
+	direct := len(e.NonRelocatable) > 0 && e.NonRelocatable[0] == e.Formula
+	deps := e.NonRelocatable
+	if direct {
+		deps = e.NonRelocatable[1:]
 	}
-	return b.String()
+
+	var reason string
+	switch {
+	case direct && len(deps) == 0:
+		reason = fmt.Sprintf("%s has a non-relocatable bottle", e.Formula)
+	case direct && len(deps) == 1:
+		reason = fmt.Sprintf("%s and dependency (%s) have non-relocatable bottles", e.Formula, deps[0])
+	case direct:
+		reason = fmt.Sprintf("%s and dependencies (%s) have non-relocatable bottles", e.Formula, strings.Join(deps, ", "))
+	case len(deps) == 1:
+		reason = fmt.Sprintf("%s has a non-relocatable dependency (%s)", e.Formula, deps[0])
+	default:
+		reason = fmt.Sprintf("%s has non-relocatable dependencies (%s)", e.Formula, strings.Join(deps, ", "))
+	}
+
+	return fmt.Sprintf("%s and would compile from source in %s/; use default host mode instead (omit --isolated) or pass --allow-source-build", reason, DirName)
 }
 
 type Prefix struct {
@@ -104,11 +120,11 @@ func (p *Prefix) BrewPath() string {
 	return filepath.Join(p.BinDir(), "brew")
 }
 
-// Env returns a copy of baseEnv with the prefix bin/sbin directories prepended
-// to PATH (deduplicated) and BREWBOX_ACTIVE/BREWBOX_ROOT/BREWBOX_MODE set for
-// relaxed mode.
+// Env returns a copy of baseEnv with the prefix bin/sbin/host-shims directories
+// prepended to PATH (deduplicated) and BREWBOX_ACTIVE/BREWBOX_ROOT/BREWBOX_MODE
+// set for strict mode.
 func (p *Prefix) Env(baseEnv []string) []string {
-	return p.EnvForMode(baseEnv, manifest.ModeRelaxed)
+	return p.EnvForMode(baseEnv, manifest.ModeStrict)
 }
 
 // EnvForManifest returns baseEnv with m.Env overrides applied (in sorted key
@@ -147,11 +163,11 @@ func (p *Prefix) EnvForManifest(baseEnv []string, m *manifest.Manifest) []string
 }
 
 // EnvForMode returns a copy of baseEnv configured for the given manifest mode.
-// In strict mode, .brewbox/host-shims is added to PATH and global Homebrew bin
-// directories are stripped.
+// Both modes prepend .brewbox/bin, .brewbox/sbin, and .brewbox/host-shims;
+// strict mode (default) also strips global Homebrew bin directories.
 func (p *Prefix) EnvForMode(baseEnv []string, mode string) []string {
 	if mode == "" {
-		mode = manifest.ModeRelaxed
+		mode = manifest.ModeStrict
 	}
 
 	var currentPath string
@@ -223,17 +239,19 @@ func (p *Prefix) buildStrictPath(currentPath string) []string {
 func (p *Prefix) buildRelaxedPath(currentPath string) []string {
 	binDir := p.BinDir()
 	sbinDir := p.SbinDir()
+	hostShimsDir := p.HostShimsDir()
 	cleanBin := filepath.Clean(binDir)
 	cleanSbin := filepath.Clean(sbinDir)
+	cleanHostShims := filepath.Clean(hostShimsDir)
 
-	pathEntries := []string{binDir, sbinDir}
+	pathEntries := []string{binDir, sbinDir, hostShimsDir}
 	if currentPath != "" {
 		for _, dir := range filepath.SplitList(currentPath) {
 			if dir == "" {
 				continue
 			}
 			cleaned := filepath.Clean(dir)
-			if cleaned == cleanBin || cleaned == cleanSbin {
+			if cleaned == cleanBin || cleaned == cleanSbin || cleaned == cleanHostShims {
 				continue
 			}
 			pathEntries = append(pathEntries, dir)
@@ -360,7 +378,7 @@ func (p *Prefix) EnsureBootstrapped(ctx context.Context, out io.Writer) error {
 	return nil
 }
 
-func (p *Prefix) Install(ctx context.Context, m *manifest.Manifest, out io.Writer) error {
+func (p *Prefix) Install(ctx context.Context, m *manifest.Manifest, allowSourceBuild bool, out io.Writer) error {
 	if m == nil {
 		return errors.New("manifest is nil")
 	}
@@ -368,32 +386,24 @@ func (p *Prefix) Install(ctx context.Context, m *manifest.Manifest, out io.Write
 		return nil
 	}
 
-	var missingHost []string
 	for _, name := range slices.Sorted(maps.Keys(m.Packages)) {
 		pkg := m.Packages[name]
 		formula := FormulaName(name, pkg.Version)
 
 		switch pkg.Source {
 		case manifest.SourceIsolated:
-			if err := p.installIsolated(ctx, formula, out); err != nil {
+			if err := p.installIsolated(ctx, formula, allowSourceBuild, out); err != nil {
 				return err
 			}
 		case manifest.SourceHost:
-			present, err := p.checkHostFormula(ctx, formula, out)
-			if err != nil {
+			if err := p.ensureHostFormula(ctx, formula, out); err != nil {
 				return err
-			}
-			if !present {
-				missingHost = append(missingHost, formula)
 			}
 		default:
 			return fmt.Errorf("package %q has unsupported source %q", name, pkg.Source)
 		}
 	}
 
-	if len(missingHost) > 0 {
-		return &MissingHostPackagesError{Packages: missingHost}
-	}
 	return p.SyncHostShims(ctx, m)
 }
 
@@ -403,13 +413,6 @@ func (p *Prefix) SyncHostShims(ctx context.Context, m *manifest.Manifest) error 
 	}
 
 	shimsDir := p.HostShimsDir()
-	if m.EffectiveMode() != manifest.ModeStrict {
-		if err := os.RemoveAll(shimsDir); err != nil {
-			return fmt.Errorf("removing %s: %w", shimsDir, err)
-		}
-		return nil
-	}
-
 	if err := os.RemoveAll(shimsDir); err != nil {
 		return fmt.Errorf("clearing %s: %w", shimsDir, err)
 	}
@@ -479,7 +482,7 @@ func linkDirExecutables(srcDir, shimsDir string) error {
 	return nil
 }
 
-func (p *Prefix) Add(ctx context.Context, name string, pkg manifest.Package, out io.Writer) error {
+func (p *Prefix) Add(ctx context.Context, name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("package name cannot be empty")
 	}
@@ -487,19 +490,9 @@ func (p *Prefix) Add(ctx context.Context, name string, pkg manifest.Package, out
 	formula := FormulaName(name, pkg.Version)
 	switch pkg.Source {
 	case manifest.SourceIsolated:
-		if err := p.warnNonRelocatable(ctx, name, pkg, out); err != nil {
-			return err
-		}
-		return p.installIsolated(ctx, formula, out)
+		return p.installIsolated(ctx, formula, allowSourceBuild, out)
 	case manifest.SourceHost:
-		present, err := p.checkHostFormula(ctx, formula, out)
-		if err != nil {
-			return err
-		}
-		if !present {
-			return &MissingHostPackagesError{Packages: []string{formula}}
-		}
-		return nil
+		return p.ensureHostFormula(ctx, formula, out)
 	default:
 		return fmt.Errorf("package %q has unsupported source %q", name, pkg.Source)
 	}
@@ -561,7 +554,52 @@ func (p *Prefix) uninstallIsolated(ctx context.Context, formula string, out io.W
 	return writeStatus(out, "  isolated %s: uninstalled\n", formula)
 }
 
-func (p *Prefix) installIsolated(ctx context.Context, formula string, out io.Writer) error {
+func (p *Prefix) isIsolatedInstalled(ctx context.Context, formula string) (bool, error) {
+	if _, err := p.stat(p.BrewPath()); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("checking %s: %w", p.BrewPath(), err)
+	}
+	host, err := p.DetectHost(ctx)
+	if err != nil {
+		return false, err
+	}
+	env := buildBrewEnv(os.Environ(), host.Cache)
+	if _, err := p.runner.Run(ctx, Command{
+		Name: p.BrewPath(),
+		Args: []string{"list", "--formula", formula},
+		Env:  env,
+	}); err == nil {
+		return true, nil
+	} else if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return false, nil
+}
+
+func (p *Prefix) installIsolated(ctx context.Context, formula string, allowSourceBuild bool, out io.Writer) error {
+	installed, err := p.isIsolatedInstalled(ctx, formula)
+	if err != nil {
+		return err
+	}
+	if installed {
+		return writeStatus(out, "  isolated %s: already installed\n", formula)
+	}
+
+	if !allowSourceBuild {
+		nonRelocatable, err := p.CheckRelocatability(ctx, formula)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && len(nonRelocatable) > 0 {
+			return &NonRelocatableFormulaError{
+				Formula:        formula,
+				NonRelocatable: nonRelocatable,
+			}
+		}
+	}
+
 	if err := p.EnsureBootstrapped(ctx, out); err != nil {
 		return err
 	}
@@ -571,16 +609,6 @@ func (p *Prefix) installIsolated(ctx context.Context, formula string, out io.Wri
 	}
 
 	env := buildBrewEnv(os.Environ(), host.Cache)
-	if _, err := p.runner.Run(ctx, Command{
-		Name: p.BrewPath(),
-		Args: []string{"list", "--formula", formula},
-		Env:  env,
-	}); err == nil {
-		return writeStatus(out, "  isolated %s: already installed\n", formula)
-	} else if ctx.Err() != nil {
-		return ctx.Err()
-	}
-
 	installTarget := formula
 	if filepath.Base(formula) == formula && formula != "." && formula != ".." {
 		pinnedFormulaPath := filepath.Join(p.TapDir(), "Formula", formula+".rb")
@@ -606,28 +634,34 @@ func (p *Prefix) installIsolated(ctx context.Context, formula string, out io.Wri
 	return writeStatus(out, "  isolated %s: installed\n", formula)
 }
 
-func (p *Prefix) checkHostFormula(ctx context.Context, formula string, out io.Writer) (bool, error) {
+func (p *Prefix) ensureHostFormula(ctx context.Context, formula string, out io.Writer) error {
 	host, err := p.DetectHost(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
 
+	env := buildHostInstallEnv(os.Environ())
 	if _, err := p.runner.Run(ctx, Command{
 		Name: host.BrewPath,
 		Args: []string{"list", "--formula", formula},
+		Env:  env,
 	}); err == nil {
-		if err := writeStatus(out, "  host %s: ok\n", formula); err != nil {
-			return false, err
-		}
-		return true, nil
+		return writeStatus(out, "  host %s: ok\n", formula)
 	} else if ctx.Err() != nil {
-		return false, ctx.Err()
+		return ctx.Err()
 	}
 
-	if err := writeStatus(out, "  host %s: missing\n", formula); err != nil {
-		return false, err
+	if err := writeStatus(out, "Installing %s on host Homebrew...\n", formula); err != nil {
+		return err
 	}
-	return false, nil
+	if err := p.runner.RunStream(ctx, Command{
+		Name: host.BrewPath,
+		Args: []string{"install", "--formula", "--force-bottle", "--yes", formula},
+		Env:  env,
+	}, out); err != nil {
+		return fmt.Errorf("installing host formula %s failed: %w", formula, err)
+	}
+	return writeStatus(out, "  host %s: installed\n", formula)
 }
 
 func (p *Prefix) findHostBrew() (string, error) {
@@ -845,43 +879,27 @@ func buildHostQueryEnv(baseEnv []string) []string {
 	)
 }
 
-func (p *Prefix) warnNonRelocatable(ctx context.Context, name string, pkg manifest.Package, out io.Writer) error {
-	formula := FormulaName(name, pkg.Version)
-	nonRelocatable, err := p.CheckRelocatability(ctx, formula)
-	if err != nil || len(nonRelocatable) == 0 {
-		return nil
+func buildHostInstallEnv(baseEnv []string) []string {
+	env := make([]string, 0, len(baseEnv)+4)
+	for _, entry := range baseEnv {
+		key, _, hasSep := strings.Cut(entry, "=")
+		if hasSep {
+			switch key {
+			case "HOMEBREW_NO_ASK",
+				"HOMEBREW_NO_AUTO_UPDATE",
+				"HOMEBREW_NO_ENV_HINTS",
+				"HOMEBREW_NO_INSTALL_CLEANUP":
+				continue
+			}
+		}
+		env = append(env, entry)
 	}
-
-	direct := nonRelocatable[0] == formula
-	deps := nonRelocatable
-	if direct {
-		deps = nonRelocatable[1:]
-	}
-
-	var msg string
-	switch {
-	case direct && len(deps) == 0:
-		msg = fmt.Sprintf("Warning: %s has a non-relocatable bottle and may compile from source in %s/.\n", formula, DirName)
-	case direct && len(deps) == 1:
-		msg = fmt.Sprintf("Warning: %s and dependency (%s) have non-relocatable bottles and may compile from source in %s/.\n", formula, deps[0], DirName)
-	case direct:
-		msg = fmt.Sprintf("Warning: %s and dependencies (%s) have non-relocatable bottles and may compile from source in %s/.\n", formula, strings.Join(deps, ", "), DirName)
-	case len(deps) == 1:
-		msg = fmt.Sprintf("Warning: %s has a non-relocatable dependency (%s) and may compile from source in %s/.\n", formula, deps[0], DirName)
-	default:
-		msg = fmt.Sprintf("Warning: %s has non-relocatable dependencies (%s) and may compile from source in %s/.\n", formula, strings.Join(deps, ", "), DirName)
-	}
-
-	if err := writeStatus(out, "%s", msg); err != nil {
-		return err
-	}
-
-	hostCmd := "brewbox add " + name
-	if pkg.Version != "" {
-		hostCmd += " --version " + pkg.Version
-	}
-	hostCmd += " --host"
-	return writeStatus(out, "Tip: Use host Homebrew instead: %s\n", hostCmd)
+	return append(env,
+		"HOMEBREW_NO_ASK=1",
+		"HOMEBREW_NO_AUTO_UPDATE=1",
+		"HOMEBREW_NO_ENV_HINTS=1",
+		"HOMEBREW_NO_INSTALL_CLEANUP=1",
+	)
 }
 
 func writeStatus(out io.Writer, format string, args ...any) error {

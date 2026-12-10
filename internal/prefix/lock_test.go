@@ -321,6 +321,10 @@ func TestUpdateSingleTargetAndNotInstalledFallback(t *testing.T) {
 					return []byte("/opt/homebrew\n"), nil
 				case slices.Equal(cmd.Args, []string{"--cache"}):
 					return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+				case slices.Equal(cmd.Args, []string{"deps", "jq"}):
+					return []byte(""), nil
+				case slices.Equal(cmd.Args, []string{"info", "--json=v2", "jq"}):
+					return []byte(`{"formulae":[{"name":"jq","bottle":{"stable":{"files":{"arm64_sequoia":{"cellar":":any"},"sequoia":{"cellar":":any"}}}}}]}`), nil
 				case slices.Equal(cmd.Args, []string{"info", "--json=v2", "jq", "node@22"}):
 					return []byte(`{"formulae":[
 						{"name":"jq","full_name":"jq","tap":"homebrew/core","versions":{"stable":"1.7.2"}},

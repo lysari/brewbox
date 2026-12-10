@@ -25,14 +25,20 @@ func ParseBrewfile(content, defaultSource string) (map[string]Package, []string,
 		directive, rest := splitBrewfileDirective(trimmed)
 		switch directive {
 		case "brew":
-			formula, ok := extractQuotedArg(rest)
+			formula, tail, ok := extractQuotedArg(rest)
 			if !ok {
 				skipped = append(skipped, fmt.Sprintf("line %d: skipped unparseable brew directive: %s", i+1, trimmed))
 				continue
 			}
+			source := defaultSource
+			if _, comment, hasComment := strings.Cut(tail, "#"); hasComment {
+				if trimmedComment := strings.TrimSpace(comment); trimmedComment == SourceHost || trimmedComment == SourceIsolated {
+					source = trimmedComment
+				}
+			}
 			name, version := splitFormulaVersion(formula)
 			packages[name] = Package{
-				Source:  defaultSource,
+				Source:  source,
 				Version: version,
 			}
 		case "tap", "cask", "mas", "vscode", "whalebrew":
@@ -57,8 +63,8 @@ func FormatBrewfile(m *Manifest) string {
 			formula = name + "@" + pkg.Version
 		}
 		fmt.Fprintf(&b, "brew %q", formula)
-		if pkg.Source == SourceHost {
-			b.WriteString(" # host")
+		if pkg.Source == SourceIsolated {
+			b.WriteString(" # isolated")
 		}
 		b.WriteByte('\n')
 	}
@@ -73,27 +79,27 @@ func splitBrewfileDirective(line string) (string, string) {
 	return line[:idx], strings.TrimSpace(line[idx:])
 }
 
-func extractQuotedArg(rest string) (string, bool) {
+func extractQuotedArg(rest string) (string, string, bool) {
 	rest = strings.TrimSpace(rest)
 	rest = strings.TrimPrefix(rest, "(")
 	rest = strings.TrimSpace(rest)
 	if len(rest) < 2 {
-		return "", false
+		return "", "", false
 	}
 
 	quote := rest[0]
 	if quote != '"' && quote != '\'' {
-		return "", false
+		return "", "", false
 	}
 	end := strings.IndexByte(rest[1:], quote)
 	if end <= 0 {
-		return "", false
+		return "", "", false
 	}
 	val := strings.TrimSpace(rest[1 : 1+end])
 	if val == "" {
-		return "", false
+		return "", "", false
 	}
-	return val, true
+	return val, rest[2+end:], true
 }
 
 func splitFormulaVersion(formula string) (string, string) {

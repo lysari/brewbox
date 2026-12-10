@@ -68,7 +68,7 @@ type shellConfig struct {
 	shellPath string
 	baseEnv   []string
 	pathLine  string
-	initHook  string
+	initHook  manifest.Script
 }
 
 func execProjectShell(dir string, m *manifest.Manifest, out outputStreams) int {
@@ -103,16 +103,13 @@ func execProjectShell(dir string, m *manifest.Manifest, out outputStreams) int {
 		defer cleanup()
 	}
 
-	entryHint := fmt.Sprintf("Entering brewbox shell (%s). Type 'exit' to leave.\n", projectName)
-	if mode == manifest.ModeStrict {
-		entryHint = fmt.Sprintf("Entering brewbox shell (%s, strict mode). Type 'exit' to leave.\n", projectName)
-	}
+	entryHint := fmt.Sprintf("Entering brewbox shell (%s, %s mode). Type 'exit' to leave.\n", projectName, mode)
 	if _, err := io.WriteString(out.stdout, entryHint); err != nil {
 		return 1
 	}
 
 	shellName := filepath.Base(shellPath)
-	needsExternalInitHook := initHook != "" && shellName != "zsh" && shellName != "bash"
+	needsExternalInitHook := len(initHook) > 0 && shellName != "zsh" && shellName != "bash"
 	if needsExternalInitHook {
 		if code := runInitHook(initHook, projectEnv, out); code != 0 {
 			return code
@@ -136,8 +133,13 @@ func execProjectShell(dir string, m *manifest.Manifest, out outputStreams) int {
 	return 0
 }
 
-func runInitHook(initHook string, env []string, out outputStreams) int {
-	cmd := exec.Command("/bin/sh", "-c", initHook)
+func runInitHook(initHook manifest.Script, env []string, out outputStreams) int {
+	var cmd *exec.Cmd
+	if len(initHook) > 1 {
+		cmd = exec.Command("/bin/sh", "-e", "-c", strings.Join(initHook, "\n"))
+	} else {
+		cmd = exec.Command("/bin/sh", "-c", initHook[0])
+	}
 	cmd.Env = env
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = out.stdout
@@ -157,7 +159,7 @@ func runInitHook(initHook string, env []string, out outputStreams) int {
 }
 
 func buildShellCommand(p *prefix.Prefix, cfg shellConfig, mode string) (*exec.Cmd, func(), error) {
-	pathPrefix := p.BinDir() + string(os.PathListSeparator) + p.SbinDir()
+	pathPrefix := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir()}, string(os.PathListSeparator))
 	cfg.pathLine = fmt.Sprintf("export PATH=%s\"${PATH:+:$PATH}\"\n", quoteShellArg(pathPrefix))
 	if mode == manifest.ModeStrict {
 		var strictPath string
@@ -217,12 +219,7 @@ func buildZshCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	zshrc.WriteString("  \"[brewbox]\"*) ;;\n")
 	zshrc.WriteString("  *) PROMPT=\"[brewbox] ${PROMPT:-%# }\" ;;\n")
 	zshrc.WriteString("esac\n")
-	if cfg.initHook != "" {
-		zshrc.WriteString(cfg.initHook)
-		if !strings.HasSuffix(cfg.initHook, "\n") {
-			zshrc.WriteByte('\n')
-		}
-	}
+	writeInitHook(&zshrc, cfg.initHook)
 
 	if err := os.WriteFile(filepath.Join(tmpDir, ".zshrc"), []byte(zshrc.String()), 0o600); err != nil {
 		return nil, nil, fmt.Errorf("writing temporary .zshrc: %w", errors.Join(err, os.RemoveAll(tmpDir)))
@@ -250,12 +247,7 @@ func buildBashCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	rc.WriteString("  \"[brewbox]\"*) ;;\n")
 	rc.WriteString("  *) PS1=\"[brewbox] ${PS1:-\\$ }\" ;;\n")
 	rc.WriteString("esac\n")
-	if cfg.initHook != "" {
-		rc.WriteString(cfg.initHook)
-		if !strings.HasSuffix(cfg.initHook, "\n") {
-			rc.WriteByte('\n')
-		}
-	}
+	writeInitHook(&rc, cfg.initHook)
 
 	if _, err := io.WriteString(tmpFile, rc.String()); err != nil {
 		return nil, nil, fmt.Errorf("writing temporary bash rcfile: %w", errors.Join(err, tmpFile.Close(), os.Remove(tmpPath)))
@@ -267,6 +259,32 @@ func buildBashCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	cmd := exec.Command(cfg.shellPath, "--rcfile", tmpPath)
 	cmd.Env = cfg.baseEnv
 	return cmd, func() { os.Remove(tmpPath) }, nil
+}
+
+func writeInitHook(b *strings.Builder, hook manifest.Script) {
+	if len(hook) == 0 {
+		return
+	}
+	if len(hook) == 1 {
+		b.WriteString(hook[0])
+		if !strings.HasSuffix(hook[0], "\n") {
+			b.WriteByte('\n')
+		}
+		return
+	}
+	// Chain steps in brace groups so env/cd changes persist in the interactive shell without leaving set -e enabled.
+	for i, cmd := range hook {
+		if i > 0 {
+			b.WriteString(" && ")
+		}
+		b.WriteString("{\n")
+		b.WriteString(cmd)
+		if !strings.HasSuffix(cmd, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteByte('}')
+	}
+	b.WriteByte('\n')
 }
 
 func quoteShellArg(s string) string {

@@ -286,18 +286,20 @@ func TestRunInstallEmptyPackages(t *testing.T) {
 }
 
 type fakePrefixInstaller struct {
-	installCalls int
-	resolveCalls int
-	verifyCalls  int
-	onInstall    func(m *manifest.Manifest, out io.Writer) error
-	onResolve    func(m *manifest.Manifest) (*lockfile.Lockfile, error)
-	onVerify     func(lf *lockfile.Lockfile) error
+	installCalls     int
+	resolveCalls     int
+	verifyCalls      int
+	allowSourceBuild bool
+	onInstall        func(m *manifest.Manifest, allowSourceBuild bool, out io.Writer) error
+	onResolve        func(m *manifest.Manifest) (*lockfile.Lockfile, error)
+	onVerify         func(lf *lockfile.Lockfile) error
 }
 
-func (f *fakePrefixInstaller) Install(_ context.Context, m *manifest.Manifest, out io.Writer) error {
+func (f *fakePrefixInstaller) Install(_ context.Context, m *manifest.Manifest, allowSourceBuild bool, out io.Writer) error {
 	f.installCalls++
+	f.allowSourceBuild = allowSourceBuild
 	if f.onInstall != nil {
-		return f.onInstall(m, out)
+		return f.onInstall(m, allowSourceBuild, out)
 	}
 	return nil
 }
@@ -361,8 +363,16 @@ func TestRunInstallWritesLockfile(t *testing.T) {
 	if !strings.Contains(stdout, "Updated brewbox.lock.") || !strings.Contains(stdout, "All packages reconciled.") {
 		t.Errorf("install stdout = %q, want Updated brewbox.lock. and All packages reconciled.", stdout)
 	}
-	if fake.installCalls != 1 || fake.resolveCalls != 1 {
-		t.Errorf("calls = (install=%d resolve=%d), want (1, 1)", fake.installCalls, fake.resolveCalls)
+	if fake.installCalls != 1 || fake.resolveCalls != 1 || fake.allowSourceBuild {
+		t.Errorf("calls = (install=%d resolve=%d allowSourceBuild=%v), want (1, 1, false)", fake.installCalls, fake.resolveCalls, fake.allowSourceBuild)
+	}
+
+	_, stderr = assertRun(t, []string{"install", "--allow-source-build"}, 0)
+	if stderr != "" {
+		t.Fatalf("install --allow-source-build wrote unexpected stderr: %q", stderr)
+	}
+	if !fake.allowSourceBuild {
+		t.Errorf("install --allow-source-build did not forward allowSourceBuild=true")
 	}
 
 	lf, err := lockfile.Load(filepath.Join(dir, lockfile.FileName))
@@ -474,8 +484,16 @@ func TestRunInstallFrozenInSyncDoesNotRewriteLockfile(t *testing.T) {
 	if !strings.Contains(stdout, "All packages reconciled.") {
 		t.Errorf("install --frozen stdout = %q, want All packages reconciled.", stdout)
 	}
-	if fake.verifyCalls != 1 || fake.installCalls != 1 || fake.resolveCalls != 0 {
-		t.Errorf("calls = (verify=%d install=%d resolve=%d), want (1, 1, 0)", fake.verifyCalls, fake.installCalls, fake.resolveCalls)
+	if fake.verifyCalls != 1 || fake.installCalls != 1 || fake.resolveCalls != 0 || fake.allowSourceBuild {
+		t.Errorf("calls = (verify=%d install=%d resolve=%d allowSourceBuild=%v), want (1, 1, 0, false)", fake.verifyCalls, fake.installCalls, fake.resolveCalls, fake.allowSourceBuild)
+	}
+
+	_, stderr = assertRun(t, []string{"install", "--frozen", "--allow-source-build"}, 0)
+	if stderr != "" {
+		t.Fatalf("install --frozen --allow-source-build wrote unexpected stderr: %q", stderr)
+	}
+	if !fake.allowSourceBuild {
+		t.Errorf("install --frozen --allow-source-build did not forward allowSourceBuild=true")
 	}
 
 	afterBytes, err := os.ReadFile(lockPath)
@@ -659,14 +677,14 @@ func TestRunUnknownCommand(t *testing.T) {
 }
 
 type fakePackageManager struct {
-	onAdd           func(name string, pkg manifest.Package, out io.Writer) error
+	onAdd           func(name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error
 	onRemove        func(name string, pkg manifest.Package, out io.Writer) error
 	onSyncHostShims func(m *manifest.Manifest) error
 }
 
-func (f *fakePackageManager) Add(_ context.Context, name string, pkg manifest.Package, out io.Writer) error {
+func (f *fakePackageManager) Add(_ context.Context, name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error {
 	if f.onAdd != nil {
-		return f.onAdd(name, pkg, out)
+		return f.onAdd(name, pkg, allowSourceBuild, out)
 	}
 	return nil
 }
@@ -696,7 +714,7 @@ func assertAddInvalidArgs(t *testing.T, args []string, wantErr string) {
 	}
 }
 
-func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg manifest.Package) {
+func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg manifest.Package, wantAllowSourceBuild bool) {
 	t.Helper()
 	dir := t.TempDir()
 	manifestPath := filepath.Join(dir, manifest.FileName)
@@ -707,12 +725,14 @@ func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg m
 
 	var gotName string
 	var gotPkg manifest.Package
+	var gotAllowSourceBuild bool
 	prev := newPackageManager
 	newPackageManager = func(string) packageManager {
 		return &fakePackageManager{
-			onAdd: func(name string, pkg manifest.Package, _ io.Writer) error {
+			onAdd: func(name string, pkg manifest.Package, allowSourceBuild bool, _ io.Writer) error {
 				gotName = name
 				gotPkg = pkg
+				gotAllowSourceBuild = allowSourceBuild
 				return nil
 			},
 		}
@@ -726,8 +746,8 @@ func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg m
 	if !strings.Contains(stdout, "Added ") {
 		t.Errorf("Run(%v) stdout = %q, want confirmation", args, stdout)
 	}
-	if gotName != wantPkgName || gotPkg != wantPkg {
-		t.Errorf("Run(%v) Add called with (%q, %+v), want (%q, %+v)", args, gotName, gotPkg, wantPkgName, wantPkg)
+	if gotName != wantPkgName || gotPkg != wantPkg || gotAllowSourceBuild != wantAllowSourceBuild {
+		t.Errorf("Run(%v) Add called with (%q, %+v, allowSourceBuild=%v), want (%q, %+v, allowSourceBuild=%v)", args, gotName, gotPkg, gotAllowSourceBuild, wantPkgName, wantPkg, wantAllowSourceBuild)
 	}
 
 	loaded, err := manifest.Load(manifestPath)
@@ -765,6 +785,8 @@ func TestRunAddHelpAndInvalidArgs(t *testing.T) {
 	assertAddInvalidArgs(t, []string{"add"}, "missing package name")
 	assertAddInvalidArgs(t, []string{"add", "jq", "git"}, "unexpected argument")
 	assertAddInvalidArgs(t, []string{"add", "jq", "--isolated", "--host"}, "cannot combine --isolated and --host")
+	assertAddInvalidArgs(t, []string{"add", "jq", "--allow-source-build"}, "--allow-source-build requires --isolated")
+	assertAddInvalidArgs(t, []string{"add", "jq", "--host", "--allow-source-build"}, "--allow-source-build cannot be combined with --host")
 	assertAddInvalidArgs(t, []string{"add", "jq", "--bogus"}, "unknown flag")
 	assertAddInvalidArgs(t, []string{"add", "node", "--version"}, "missing value for --version")
 	assertAddInvalidArgs(t, []string{"add", "node", "--version="}, "missing value for --version")
@@ -785,11 +807,12 @@ func TestRunAddMissingManifest(t *testing.T) {
 }
 
 func TestRunAddFlagOrderAndManifestUpdate(t *testing.T) {
-	assertAddSuccess(t, []string{"add", "jq"}, "jq", manifest.Package{Source: manifest.SourceIsolated})
-	assertAddSuccess(t, []string{"add", "jq", "--isolated"}, "jq", manifest.Package{Source: manifest.SourceIsolated})
-	assertAddSuccess(t, []string{"add", "--host", "git"}, "git", manifest.Package{Source: manifest.SourceHost})
-	assertAddSuccess(t, []string{"add", "node", "--version", "22"}, "node", manifest.Package{Source: manifest.SourceIsolated, Version: "22"})
-	assertAddSuccess(t, []string{"add", "--version=22", "node"}, "node", manifest.Package{Source: manifest.SourceIsolated, Version: "22"})
+	assertAddSuccess(t, []string{"add", "jq"}, "jq", manifest.Package{Source: manifest.SourceHost}, false)
+	assertAddSuccess(t, []string{"add", "jq", "--isolated"}, "jq", manifest.Package{Source: manifest.SourceIsolated}, false)
+	assertAddSuccess(t, []string{"add", "git", "--isolated", "--allow-source-build"}, "git", manifest.Package{Source: manifest.SourceIsolated}, true)
+	assertAddSuccess(t, []string{"add", "--host", "git"}, "git", manifest.Package{Source: manifest.SourceHost}, false)
+	assertAddSuccess(t, []string{"add", "node", "--version", "22"}, "node", manifest.Package{Source: manifest.SourceHost, Version: "22"}, false)
+	assertAddSuccess(t, []string{"add", "--version=22", "node"}, "node", manifest.Package{Source: manifest.SourceHost, Version: "22"}, false)
 }
 
 func TestRunAddLeavesManifestUnchangedOnFailure(t *testing.T) {
@@ -807,16 +830,16 @@ func TestRunAddLeavesManifestUnchangedOnFailure(t *testing.T) {
 	prev := newPackageManager
 	newPackageManager = func(string) packageManager {
 		return &fakePackageManager{
-			onAdd: func(name string, _ manifest.Package, _ io.Writer) error {
-				return &prefix.MissingHostPackagesError{Packages: []string{name}}
+			onAdd: func(name string, _ manifest.Package, _ bool, _ io.Writer) error {
+				return &prefix.NonRelocatableFormulaError{Formula: name, NonRelocatable: []string{name}}
 			},
 		}
 	}
 	t.Cleanup(func() { newPackageManager = prev })
 
-	_, stderr := assertRun(t, []string{"add", "--host", "ripgrep"}, 1)
-	if !strings.Contains(stderr, "brew install ripgrep") {
-		t.Errorf("stderr = %q, want brew install ripgrep hint", stderr)
+	_, stderr := assertRun(t, []string{"add", "--isolated", "git"}, 1)
+	if !strings.Contains(stderr, "--allow-source-build") {
+		t.Errorf("stderr = %q, want --allow-source-build hint", stderr)
 	}
 
 	after, err := os.ReadFile(manifestPath)
@@ -1039,11 +1062,11 @@ func TestRunShellExecutesWithEnvAndPropagatesExitCode(t *testing.T) {
 	}
 
 	p := prefix.New(cwd)
-	wantHint := "Entering brewbox shell (app). Type 'exit' to leave.\n"
+	wantHint := "Entering brewbox shell (app, strict mode). Type 'exit' to leave.\n"
 	if !strings.HasPrefix(stdout, wantHint) {
 		t.Errorf("shell stdout = %q, want prefix %q", stdout, wantHint)
 	}
-	wantPathPrefix := "PATH=" + p.BinDir() + string(os.PathListSeparator) + p.SbinDir()
+	wantPathPrefix := "PATH=" + p.BinDir() + string(os.PathListSeparator) + p.SbinDir() + string(os.PathListSeparator) + p.HostShimsDir()
 	if !strings.Contains(stdout, wantPathPrefix) {
 		t.Errorf("shell stdout = %q, want PATH starting with %q", stdout, wantPathPrefix)
 	}
@@ -1061,7 +1084,9 @@ func TestRunShellZshWrapper(t *testing.T) {
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll failed: %v", err)
 	}
-	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), manifest.Default("")); err != nil {
+	m := manifest.Default("")
+	m.Mode = manifest.ModeRelaxed
+	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), m); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
 
@@ -1109,7 +1134,7 @@ func TestRunShellZshWrapper(t *testing.T) {
 		t.Fatalf("shell wrote unexpected stderr: %q", stderr)
 	}
 
-	wantHint := "Entering brewbox shell (my project). Type 'exit' to leave.\n"
+	wantHint := "Entering brewbox shell (my project, relaxed mode). Type 'exit' to leave.\n"
 	if !strings.HasPrefix(stdout, wantHint) {
 		t.Errorf("stdout = %q, want prefix %q", stdout, wantHint)
 	}
@@ -1124,7 +1149,7 @@ func TestRunShellZshWrapper(t *testing.T) {
 	}
 
 	p := prefix.New(cwd)
-	wantPathPrefix := "PATH=" + p.BinDir() + string(os.PathListSeparator) + p.SbinDir() + string(os.PathListSeparator) + "/opt/homebrew/bin"
+	wantPathPrefix := "PATH=" + strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/opt/homebrew/bin"}, string(os.PathListSeparator))
 	if !strings.Contains(stdout, wantPathPrefix) {
 		t.Errorf("stdout = %q, want PATH starting with %q", stdout, wantPathPrefix)
 	}
@@ -1198,7 +1223,9 @@ func TestRunShellBashWrapper(t *testing.T) {
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll failed: %v", err)
 	}
-	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), manifest.Default("bash-app")); err != nil {
+	m := manifest.Default("bash-app")
+	m.Mode = manifest.ModeRelaxed
+	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), m); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
 
@@ -1241,7 +1268,7 @@ func TestRunShellBashWrapper(t *testing.T) {
 		t.Fatalf("shell wrote unexpected stderr: %q", stderr)
 	}
 
-	wantHint := "Entering brewbox shell (bash-app). Type 'exit' to leave.\n"
+	wantHint := "Entering brewbox shell (bash-app, relaxed mode). Type 'exit' to leave.\n"
 	if !strings.HasPrefix(stdout, wantHint) {
 		t.Errorf("stdout = %q, want prefix %q", stdout, wantHint)
 	}
@@ -1253,7 +1280,7 @@ func TestRunShellBashWrapper(t *testing.T) {
 	}
 
 	p := prefix.New(cwd)
-	wantPathPrefix := "PATH=" + p.BinDir() + string(os.PathListSeparator) + p.SbinDir() + string(os.PathListSeparator) + "/opt/homebrew/bin"
+	wantPathPrefix := "PATH=" + strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/opt/homebrew/bin"}, string(os.PathListSeparator))
 	if !strings.Contains(stdout, wantPathPrefix) {
 		t.Errorf("stdout = %q, want PATH starting with %q", stdout, wantPathPrefix)
 	}
@@ -1508,31 +1535,48 @@ func TestRunShellZshWrapperStrictMode(t *testing.T) {
 	}
 }
 
-func TestRunAddAndRemoveStrictModeSyncHostShims(t *testing.T) {
+func TestRunAddAndRemoveStrictAndRelaxedSyncEffectiveHostShims(t *testing.T) {
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	globalPath := filepath.Join(xdgDir, "brewbox", manifest.FileName)
+	if err := os.MkdirAll(filepath.Dir(globalPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll(global) failed: %v", err)
+	}
+	globalManifest := manifest.Default("")
+	globalManifest.Packages["rg"] = manifest.Package{Source: manifest.SourceHost}
+	if err := manifest.Save(globalPath, globalManifest); err != nil {
+		t.Fatalf("Save(global) failed: %v", err)
+	}
+
 	dir := t.TempDir()
 	manifestPath := filepath.Join(dir, manifest.FileName)
-	m := manifest.Default("strict-app")
-	m.Mode = manifest.ModeStrict
+	m := manifest.Default("relaxed-app")
+	m.Mode = manifest.ModeRelaxed
 	if err := manifest.Save(manifestPath, m); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
 	t.Chdir(dir)
 
-	var syncedSnapshots []bool
+	type syncSnapshot struct {
+		hasGit bool
+		hasRG  bool
+	}
+	var syncedSnapshots []syncSnapshot
 	prev := newPackageManager
 	newPackageManager = func(string) packageManager {
 		return &fakePackageManager{
 			onSyncHostShims: func(got *manifest.Manifest) error {
 				_, hasGit := got.Packages["git"]
-				syncedSnapshots = append(syncedSnapshots, hasGit)
+				_, hasRG := got.Packages["rg"]
+				syncedSnapshots = append(syncedSnapshots, syncSnapshot{hasGit: hasGit, hasRG: hasRG})
 				return nil
 			},
 		}
 	}
 	t.Cleanup(func() { newPackageManager = prev })
 
-	if _, stderr := assertRun(t, []string{"add", "--host", "git"}, 0); stderr != "" {
-		t.Fatalf("add --host git wrote unexpected stderr: %q", stderr)
+	if _, stderr := assertRun(t, []string{"add", "git"}, 0); stderr != "" {
+		t.Fatalf("add git wrote unexpected stderr: %q", stderr)
 	}
 	if _, stderr := assertRun(t, []string{"remove", "git"}, 0); stderr != "" {
 		t.Fatalf("remove git wrote unexpected stderr: %q", stderr)
@@ -1541,11 +1585,11 @@ func TestRunAddAndRemoveStrictModeSyncHostShims(t *testing.T) {
 	if len(syncedSnapshots) != 2 {
 		t.Fatalf("SyncHostShims called %d times, want 2", len(syncedSnapshots))
 	}
-	if !syncedSnapshots[0] {
-		t.Errorf("first SyncHostShims (after add) did not see git in manifest")
+	if !syncedSnapshots[0].hasGit || !syncedSnapshots[0].hasRG {
+		t.Errorf("first SyncHostShims (after add) = %+v, want git and global rg", syncedSnapshots[0])
 	}
-	if syncedSnapshots[1] {
-		t.Errorf("second SyncHostShims (after remove) still saw git in manifest")
+	if syncedSnapshots[1].hasGit || !syncedSnapshots[1].hasRG {
+		t.Errorf("second SyncHostShims (after remove) = %+v, want no git and global rg preserved", syncedSnapshots[1])
 	}
 }
 
@@ -1565,9 +1609,9 @@ func TestRunCmdNamedScriptWithEnvArgsAndExitCode(t *testing.T) {
 		"APP_ENV":  "staging",
 		"GREETING": "hello",
 	}
-	m.Scripts = map[string]string{
-		"greet": `printf 'env=%s:%s args=%s\n' "$APP_ENV" "$GREETING" "$*"; greet-bin "$@"`,
-		"fail":  `echo failing >&2; exit 19`,
+	m.Scripts = map[string]manifest.Script{
+		"greet": {`printf 'env=%s:%s args=%s\n' "$APP_ENV" "$GREETING" "$*"; greet-bin "$@"`},
+		"fail":  {`echo failing >&2; exit 19`},
 	}
 	if err := manifest.Save(filepath.Join(dir, manifest.FileName), m); err != nil {
 		t.Fatalf("Save failed: %v", err)
@@ -1592,6 +1636,59 @@ func TestRunCmdNamedScriptWithEnvArgsAndExitCode(t *testing.T) {
 	}
 }
 
+func TestRunCmdExecutesArrayScriptSequentiallyAndStopsOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, prefix.DirName, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "step-bin"), []byte("#!/bin/sh\nprintf 'bin:%s\\n' \"$*\"\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	rawManifest := `{
+  "version": 1,
+  "name": "array-script-app",
+  "packages": {},
+  "env": {
+    "APP_ENV": "local"
+  },
+  "scripts": {
+    "lan": [
+      "STEP_VAR=from-step-1",
+      "printf 'step2:%s:%s:%s\\n' \"$APP_ENV\" \"$STEP_VAR\" \"$*\"",
+      "step-bin \"$@\""
+    ],
+    "stop_early": [
+      "echo first-step",
+      "echo boom >&2; exit 17",
+      "echo should-not-run"
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, manifest.FileName), []byte(rawManifest), 0o644); err != nil {
+		t.Fatalf("WriteFile(brewbox.json) failed: %v", err)
+	}
+	t.Chdir(dir)
+
+	stdout, stderr := assertRun(t, []string{"run", "lan", "arg1", "arg2"}, 0)
+	if stderr != "" {
+		t.Fatalf("run lan wrote unexpected stderr: %q", stderr)
+	}
+	wantOut := "step2:local:from-step-1:arg1 arg2\nbin:arg1 arg2\n"
+	if stdout != wantOut {
+		t.Errorf("run lan stdout = %q, want %q", stdout, wantOut)
+	}
+
+	failOut, failErr := assertRun(t, []string{"run", "stop_early"}, 17)
+	if failOut != "first-step\n" {
+		t.Errorf("run stop_early stdout = %q, want %q", failOut, "first-step\n")
+	}
+	if failErr != "boom\n" {
+		t.Errorf("run stop_early stderr = %q, want %q", failErr, "boom\n")
+	}
+}
+
 func TestRunCmdDoubleDashBypassesMatchingScript(t *testing.T) {
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, prefix.DirName, "bin")
@@ -1605,8 +1702,8 @@ func TestRunCmdDoubleDashBypassesMatchingScript(t *testing.T) {
 
 	m := manifest.Default("shadow-app")
 	m.Env = map[string]string{"APP_ENV": "dev"}
-	m.Scripts = map[string]string{
-		"mytool": `printf 'script:%s\n' "$*"`,
+	m.Scripts = map[string]manifest.Script{
+		"mytool": {`printf 'script:%s\n' "$*"`},
 	}
 	if err := manifest.Save(filepath.Join(dir, manifest.FileName), m); err != nil {
 		t.Fatalf("Save failed: %v", err)
@@ -1637,8 +1734,8 @@ func TestRunShellZshAndBashRunInitHookWithEnvAndPrefix(t *testing.T) {
 
 	m := manifest.Default("hook-app")
 	m.Env = map[string]string{"PROJECT_ENV": "from-manifest"}
-	m.Scripts = map[string]string{
-		"init_hook": `HOOK_RAN=yes; printf 'HOOK_ENV=%s HOOK_TOOL=%s\n' "$PROJECT_ENV" "$(hook-tool)"`,
+	m.Scripts = map[string]manifest.Script{
+		"init_hook": {`HOOK_RAN=yes; printf 'HOOK_ENV=%s HOOK_TOOL=%s\n' "$PROJECT_ENV" "$(hook-tool)"`},
 	}
 	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), m); err != nil {
 		t.Fatalf("Save failed: %v", err)
@@ -1696,6 +1793,93 @@ func TestRunShellZshAndBashRunInitHookWithEnvAndPrefix(t *testing.T) {
 	}
 }
 
+func TestRunShellArrayInitHookPersistsStateAndStopsOnFailure(t *testing.T) {
+	baseDir := t.TempDir()
+	projectDir := filepath.Join(baseDir, "array-hook-app")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	homeDir := filepath.Join(baseDir, "home")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+
+	manifestPath := filepath.Join(projectDir, manifest.FileName)
+	m := manifest.Default("array-hook-app")
+	m.Scripts = map[string]manifest.Script{
+		"init_hook": {
+			"STEP_ONE=ok",
+			"false",
+			"STEP_THREE=ran",
+		},
+	}
+	if err := manifest.Save(manifestPath, m); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	fakeZsh := filepath.Join(baseDir, "zsh")
+	fakeZshScript := "#!/bin/sh\n" +
+		"exec /bin/zsh -f -c 'source \"$ZDOTDIR/.zshenv\"; source \"$ZDOTDIR/.zshrc\"; " +
+		"printf \"ONE=%s THREE=%s\\n\" \"$STEP_ONE\" \"$STEP_THREE\"'\n"
+	if err := os.WriteFile(fakeZsh, []byte(fakeZshScript), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake zsh) failed: %v", err)
+	}
+
+	fakeBash := filepath.Join(baseDir, "bash")
+	fakeBashScript := "#!/bin/sh\n" +
+		"exec /bin/bash -c 'source \"$1\"; " +
+		"printf \"ONE=%s THREE=%s\\n\" \"$STEP_ONE\" \"$STEP_THREE\"' _ \"$2\"\n"
+	if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake bash) failed: %v", err)
+	}
+
+	t.Chdir(projectDir)
+	t.Setenv(prefix.EnvActiveVar, "")
+	t.Setenv(prefix.EnvRootVar, "")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("ZDOTDIR", "")
+
+	t.Setenv("SHELL", fakeZsh)
+	zshOut, zshErr := assertRun(t, []string{"shell"}, 0)
+	if zshErr != "" {
+		t.Fatalf("zsh shell wrote unexpected stderr: %q", zshErr)
+	}
+	if !strings.Contains(zshOut, "ONE=ok THREE=\n") {
+		t.Errorf("zsh stdout = %q, want STEP_ONE=ok and STEP_THREE empty after failure", zshOut)
+	}
+
+	t.Setenv("SHELL", fakeBash)
+	bashOut, bashErr := assertRun(t, []string{"shell"}, 0)
+	if bashErr != "" {
+		t.Fatalf("bash shell wrote unexpected stderr: %q", bashErr)
+	}
+	if !strings.Contains(bashOut, "ONE=ok THREE=\n") {
+		t.Errorf("bash stdout = %q, want STEP_ONE=ok and STEP_THREE empty after failure", bashOut)
+	}
+
+	fakeFish := filepath.Join(baseDir, "fish")
+	if err := os.WriteFile(fakeFish, []byte("#!/bin/sh\necho FISH_STARTED\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake fish) failed: %v", err)
+	}
+	m.Scripts["init_hook"] = manifest.Script{
+		"echo hook-step-1",
+		"echo hook-boom >&2; exit 29",
+		"echo hook-step-3",
+	}
+	if err := manifest.Save(manifestPath, m); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	t.Setenv("SHELL", fakeFish)
+	fishOut, fishErr := assertRun(t, []string{"shell"}, 29)
+	if !strings.Contains(fishOut, "hook-step-1\n") || strings.Contains(fishOut, "hook-step-3") || strings.Contains(fishOut, "FISH_STARTED") {
+		t.Errorf("fish stdout = %q, want only hook-step-1 before aborting", fishOut)
+	}
+	if fishErr != "hook-boom\n" {
+		t.Errorf("fish stderr = %q, want %q", fishErr, "hook-boom\n")
+	}
+}
+
 func TestRunShellOtherShellRunsInitHookBeforeLaunchAndAbortsOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, prefix.DirName, "bin")
@@ -1713,8 +1897,8 @@ func TestRunShellOtherShellRunsInitHookBeforeLaunchAndAbortsOnFailure(t *testing
 
 	m := manifest.Default("fish-app")
 	m.Env = map[string]string{"PROJECT_ENV": "fish-env"}
-	m.Scripts = map[string]string{
-		"init_hook": `printf 'INIT_HOOK env=%s tool=%s\n' "$PROJECT_ENV" "$(hook-tool)"`,
+	m.Scripts = map[string]manifest.Script{
+		"init_hook": {`printf 'INIT_HOOK env=%s tool=%s\n' "$PROJECT_ENV" "$(hook-tool)"`},
 	}
 	manifestPath := filepath.Join(dir, manifest.FileName)
 	if err := manifest.Save(manifestPath, m); err != nil {
@@ -1736,7 +1920,7 @@ func TestRunShellOtherShellRunsInitHookBeforeLaunchAndAbortsOnFailure(t *testing
 		t.Errorf("stdout = %q, want INIT_HOOK before SHELL_STARTED", stdout)
 	}
 
-	m.Scripts["init_hook"] = `echo hook-failed >&2; exit 23`
+	m.Scripts["init_hook"] = manifest.Script{`echo hook-failed >&2; exit 23`}
 	if err := manifest.Save(manifestPath, m); err != nil {
 		t.Fatalf("Save(failing hook) failed: %v", err)
 	}
@@ -1852,6 +2036,48 @@ func TestRunStatusFormatting(t *testing.T) {
 	if stdout != want {
 		t.Errorf("status stdout =\n%s\nwant:\n%s", stdout, want)
 	}
+
+	stubPrefixInspector(t, &fakePrefixInspector{
+		statusReport: &prefix.StatusReport{
+			ProjectDir:     dir,
+			PrefixDir:      filepath.Join(dir, prefix.DirName),
+			Bootstrapped:   false,
+			Mode:           manifest.ModeStrict,
+			HostShimsExist: true,
+			Packages: []prefix.PackageStatus{
+				{Name: "ripgrep", Formula: "ripgrep", Source: manifest.SourceHost, Installed: true},
+			},
+		},
+	})
+
+	hostOnlyOut, hostOnlyErr := assertRun(t, []string{"status"}, 0)
+	if hostOnlyErr != "" {
+		t.Fatalf("host-only status wrote unexpected stderr: %q", hostOnlyErr)
+	}
+	if !strings.Contains(hostOnlyOut, "(host-only)\n") {
+		t.Errorf("host-only status stdout =\n%s\nwant (host-only)", hostOnlyOut)
+	}
+
+	stubPrefixInspector(t, &fakePrefixInspector{
+		statusReport: &prefix.StatusReport{
+			ProjectDir:     dir,
+			PrefixDir:      filepath.Join(dir, prefix.DirName),
+			Bootstrapped:   false,
+			Mode:           manifest.ModeStrict,
+			HostShimsExist: false,
+			Packages: []prefix.PackageStatus{
+				{Name: "jq", Formula: "jq", Source: manifest.SourceIsolated, Installed: false},
+			},
+		},
+	})
+
+	unbootOut, unbootErr := assertRun(t, []string{"status"}, 0)
+	if unbootErr != "" {
+		t.Fatalf("unbootstrapped status wrote unexpected stderr: %q", unbootErr)
+	}
+	if !strings.Contains(unbootOut, "(not bootstrapped)\n") {
+		t.Errorf("unbootstrapped isolated status stdout =\n%s\nwant (not bootstrapped)", unbootOut)
+	}
 }
 
 func TestRunDoctorHelpInvalidArgsAndMissingManifest(t *testing.T) {
@@ -1921,12 +2147,32 @@ func TestRunDoctorExitCodesAndOutput(t *testing.T) {
 			Host:     &prefix.HostHomebrew{BrewPath: "/opt/homebrew/bin/brew"},
 			Status:   baseStatus,
 			Issues:   []string{"isolated package node@22 is not installed (run \"brewbox install\")"},
-			Warnings: []string{"isolated package python@3.12 has non-relocatable bottle(s): python@3.12 (consider using --host)"},
+			Warnings: []string{"isolated package python@3.12 has non-relocatable bottle(s): python@3.12 (consider switching to host source / omitting --isolated)"},
 		},
 	})
 	failOut, failErr := assertRun(t, []string{"doctor"}, 1)
 	if failErr != "" || !strings.Contains(failOut, "[fail] isolated package node@22") || !strings.Contains(failOut, "Doctor found 1 issue(s) and 1 warning(s).") {
 		t.Errorf("failing doctor = (%q, %q), want exit 1 with [fail]", failOut, failErr)
+	}
+
+	stubPrefixInspector(t, &fakePrefixInspector{
+		doctorReport: &prefix.DoctorReport{
+			Host: &prefix.HostHomebrew{BrewPath: "/opt/homebrew/bin/brew"},
+			Status: &prefix.StatusReport{
+				ProjectDir:     dir,
+				PrefixDir:      filepath.Join(dir, prefix.DirName),
+				Bootstrapped:   false,
+				Mode:           manifest.ModeRelaxed,
+				HostShimsExist: true,
+				Packages: []prefix.PackageStatus{
+					{Name: "node", Formula: "node@22", Source: manifest.SourceHost, Installed: true},
+				},
+			},
+		},
+	})
+	hostOnlyOut, hostOnlyErr := assertRun(t, []string{"doctor"}, 0)
+	if hostOnlyErr != "" || !strings.Contains(hostOnlyOut, "(host-only, mode: relaxed)") || !strings.Contains(hostOnlyOut, "[ok] host shims:") {
+		t.Errorf("host-only relaxed doctor = (%q, %q), want host-only status and [ok] host shims", hostOnlyOut, hostOnlyErr)
 	}
 }
 
@@ -2074,6 +2320,7 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(zshOut, "compdef _brewbox brewbox") &&
 		strings.Contains(zshOut, "--isolated") &&
 		strings.Contains(zshOut, "--host") &&
+		strings.Contains(zshOut, "--allow-source-build") &&
 		strings.Contains(zshOut, "--version") &&
 		strings.Contains(zshOut, "--frozen") &&
 		strings.Contains(zshOut, "--force") &&
@@ -2087,6 +2334,9 @@ func TestRunCompletionScripts(t *testing.T) {
 	if !hasZshTokens {
 		t.Errorf("completion zsh missing expected zsh syntax or flags")
 	}
+	if strings.Contains(zshOut, "--isolated[Install into .brewbox/ (default)]") || strings.Contains(zshOut, "as isolated (default)") {
+		t.Errorf("completion zsh still marks --isolated as default")
+	}
 
 	bashOut, bashErr := assertRun(t, []string{"completion", "bash"}, 0)
 	if bashErr != "" {
@@ -2097,6 +2347,7 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(bashOut, "complete -F _brewbox_completions brewbox") &&
 		strings.Contains(bashOut, "--isolated") &&
 		strings.Contains(bashOut, "--host") &&
+		strings.Contains(bashOut, "--allow-source-build") &&
 		strings.Contains(bashOut, "--version") &&
 		strings.Contains(bashOut, "--frozen") &&
 		strings.Contains(bashOut, "--force") &&
@@ -2121,6 +2372,7 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(fishOut, "__fish_seen_subcommand_from") &&
 		strings.Contains(fishOut, "-l isolated") &&
 		strings.Contains(fishOut, "-l host") &&
+		strings.Contains(fishOut, "-l allow-source-build") &&
 		strings.Contains(fishOut, "-l version") &&
 		strings.Contains(fishOut, "-l frozen") &&
 		strings.Contains(fishOut, "-l force") &&
@@ -2133,6 +2385,9 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(fishOut, "-s v")
 	if !hasFishTokens {
 		t.Errorf("completion fish missing expected fish syntax or flags")
+	}
+	if strings.Contains(fishOut, "-l isolated -d 'Install into .brewbox/ (default)'") || strings.Contains(fishOut, "as isolated (default)") {
+		t.Errorf("completion fish still marks --isolated as default")
 	}
 }
 
@@ -2302,6 +2557,7 @@ func TestRunShellenvHelpInvalidArgsAndMissingManifest(t *testing.T) {
 func TestRunShellenvRelaxedAndProjectEnvEscaping(t *testing.T) {
 	dir := t.TempDir()
 	m := manifest.Default("shellenv-app")
+	m.Mode = manifest.ModeRelaxed
 	m.Env = map[string]string{
 		"Z_GREETING":     "it's a 'quoted' value",
 		"A_APP_NAME":     "my cool app",
@@ -2326,7 +2582,7 @@ func TestRunShellenvRelaxedAndProjectEnvEscaping(t *testing.T) {
 	}
 
 	p := prefix.New(cwd)
-	wantPath := strings.Join([]string{p.BinDir(), p.SbinDir(), "/opt/homebrew/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	wantPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/opt/homebrew/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
 	want := strings.Join([]string{
 		"export BREWBOX_ACTIVE='1'",
 		"export BREWBOX_ROOT=" + quoteShellArg(cwd),
@@ -2511,6 +2767,8 @@ func TestRunGlobalHelpAndInvalidArgs(t *testing.T) {
 	assertGlobalInvalidArgs(t, []string{"global", "path", "extra"}, "unexpected argument", "brewbox global path --help")
 	assertGlobalInvalidArgs(t, []string{"global", "add"}, "missing package name", "brewbox global add --help")
 	assertGlobalInvalidArgs(t, []string{"global", "add", "jq", "--isolated", "--host"}, "cannot combine --isolated and --host", "brewbox global add --help")
+	assertGlobalInvalidArgs(t, []string{"global", "add", "jq", "--isolated", "--allow-source-build"}, "--allow-source-build is not supported for global add", "brewbox global add --help")
+	assertGlobalInvalidArgs(t, []string{"global", "add", "jq", "--allow-source-build"}, "--allow-source-build is not supported for global add", "brewbox global add --help")
 	assertGlobalInvalidArgs(t, []string{"global", "remove"}, "missing package name", "brewbox global remove --help")
 }
 
@@ -2555,7 +2813,7 @@ func TestRunGlobalLifecycle(t *testing.T) {
 	}
 
 	addVerOut, addVerErr := assertRun(t, []string{"global", "add", "node", "--version", "22"}, 0)
-	if addVerErr != "" || !strings.Contains(addVerOut, "Added node@22 (isolated)") {
+	if addVerErr != "" || !strings.Contains(addVerOut, "Added node@22 (host)") {
 		t.Fatalf("global add node --version 22 = (%q, %q), want confirmation", addVerOut, addVerErr)
 	}
 
@@ -2564,10 +2822,10 @@ func TestRunGlobalLifecycle(t *testing.T) {
 		t.Fatalf("global list wrote unexpected stderr: %q", listErr)
 	}
 	hasGlobalListEntries := strings.Contains(listOut, wantPath) &&
-		strings.Contains(listOut, "Mode: relaxed") &&
+		strings.Contains(listOut, "Mode: strict") &&
 		strings.Contains(listOut, "git (host)") &&
 		strings.Contains(listOut, "jq (isolated)") &&
-		strings.Contains(listOut, "node@22 (isolated)")
+		strings.Contains(listOut, "node@22 (host)")
 	if !hasGlobalListEntries {
 		t.Errorf("global list missing expected entries:\n%s", listOut)
 	}
@@ -2588,7 +2846,7 @@ func TestRunGlobalLifecycle(t *testing.T) {
 	}
 	if len(loaded.Packages) != 2 ||
 		loaded.Packages["jq"] != (manifest.Package{Source: manifest.SourceIsolated}) ||
-		loaded.Packages["node"] != (manifest.Package{Source: manifest.SourceIsolated, Version: "22"}) {
+		loaded.Packages["node"] != (manifest.Package{Source: manifest.SourceHost, Version: "22"}) {
 		t.Errorf("global manifest packages = %+v, unexpected entries", loaded.Packages)
 	}
 }
@@ -2599,7 +2857,7 @@ func TestRunGlobalAddAutoCreatesConfig(t *testing.T) {
 	wantPath := filepath.Join(xdgDir, "brewbox", manifest.FileName)
 
 	stdout, stderr := assertRun(t, []string{"global", "add", "ripgrep"}, 0)
-	if stderr != "" || !strings.Contains(stdout, "Added ripgrep (isolated)") {
+	if stderr != "" || !strings.Contains(stdout, "Added ripgrep (host)") {
 		t.Fatalf("global add ripgrep = (%q, %q), want confirmation", stdout, stderr)
 	}
 
@@ -2607,8 +2865,8 @@ func TestRunGlobalAddAutoCreatesConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(auto-created global manifest) failed: %v", err)
 	}
-	if loaded.Packages["ripgrep"] != (manifest.Package{Source: manifest.SourceIsolated}) {
-		t.Errorf("ripgrep = %+v, want isolated", loaded.Packages["ripgrep"])
+	if loaded.Packages["ripgrep"] != (manifest.Package{Source: manifest.SourceHost}) {
+		t.Errorf("ripgrep = %+v, want host", loaded.Packages["ripgrep"])
 	}
 }
 
@@ -2625,9 +2883,9 @@ func TestRunGlobalFallbackMergeShellenvAndRun(t *testing.T) {
 		"GLOBAL_ONLY": "from-global",
 		"SHARED_VAR":  "global-default",
 	}
-	globalManifest.Scripts = map[string]string{
-		"global_greet":  "printf 'hello-from-global'",
-		"shared_script": "printf 'global-script'",
+	globalManifest.Scripts = map[string]manifest.Script{
+		"global_greet":  {"printf 'hello-from-global'"},
+		"shared_script": {"printf 'global-script'"},
 	}
 	if err := manifest.Save(globalPath, globalManifest); err != nil {
 		t.Fatalf("Save(global) failed: %v", err)
@@ -2639,8 +2897,8 @@ func TestRunGlobalFallbackMergeShellenvAndRun(t *testing.T) {
 		"SHARED_VAR":   "project-override",
 		"PROJECT_ONLY": "from-project",
 	}
-	projectManifest.Scripts = map[string]string{
-		"shared_script": "printf 'project-script'",
+	projectManifest.Scripts = map[string]manifest.Script{
+		"shared_script": {"printf 'project-script'"},
 	}
 	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), projectManifest); err != nil {
 		t.Fatalf("Save(project) failed: %v", err)
@@ -2756,33 +3014,33 @@ func TestRunImportFreshAndExistingManifest(t *testing.T) {
 	if m.Name != "brew-migrate" {
 		t.Errorf("Name = %q, want brew-migrate", m.Name)
 	}
-	if m.Packages["jq"] != (manifest.Package{Source: manifest.SourceIsolated}) ||
-		m.Packages["node"] != (manifest.Package{Source: manifest.SourceIsolated, Version: "22"}) {
+	if m.Packages["jq"] != (manifest.Package{Source: manifest.SourceHost}) ||
+		m.Packages["node"] != (manifest.Package{Source: manifest.SourceHost, Version: "22"}) {
 		t.Errorf("packages = %+v, unexpected entries", m.Packages)
 	}
 
-	secondBrewfile := filepath.Join(dir, "Brewfile.host")
+	secondBrewfile := filepath.Join(dir, "Brewfile.isolated")
 	if err := os.WriteFile(secondBrewfile, []byte("brew \"jq\"\nbrew \"git\"\n"), 0o644); err != nil {
-		t.Fatalf("WriteFile(Brewfile.host) failed: %v", err)
+		t.Fatalf("WriteFile(Brewfile.isolated) failed: %v", err)
 	}
 
-	hostOut, hostErr := assertRun(t, []string{"import", "--host", "Brewfile.host"}, 0)
-	if hostErr != "" {
-		t.Fatalf("import --host wrote unexpected stderr: %q", hostErr)
+	isoOut, isoErr := assertRun(t, []string{"import", "--isolated", "Brewfile.isolated"}, 0)
+	if isoErr != "" {
+		t.Fatalf("import --isolated wrote unexpected stderr: %q", isoErr)
 	}
-	if !strings.Contains(hostOut, `Imported 1 package(s) into brewbox.json.`) {
-		t.Errorf("import --host stdout = %q, want 1 imported package", hostOut)
+	if !strings.Contains(isoOut, `Imported 1 package(s) into brewbox.json.`) {
+		t.Errorf("import --isolated stdout = %q, want 1 imported package", isoOut)
 	}
 
 	updated, err := manifest.Load(filepath.Join(dir, manifest.FileName))
 	if err != nil {
 		t.Fatalf("Load(updated brewbox.json) failed: %v", err)
 	}
-	if updated.Packages["jq"] != (manifest.Package{Source: manifest.SourceIsolated}) {
+	if updated.Packages["jq"] != (manifest.Package{Source: manifest.SourceHost}) {
 		t.Errorf("existing jq entry was overwritten: %+v", updated.Packages["jq"])
 	}
-	if updated.Packages["git"] != (manifest.Package{Source: manifest.SourceHost}) {
-		t.Errorf("git = %+v, want host", updated.Packages["git"])
+	if updated.Packages["git"] != (manifest.Package{Source: manifest.SourceIsolated}) {
+		t.Errorf("git = %+v, want isolated", updated.Packages["git"])
 	}
 }
 
@@ -2829,7 +3087,7 @@ func TestRunExportStdoutAndOutputFile(t *testing.T) {
 	}
 	t.Chdir(dir)
 
-	want := "# Generated by brewbox\nbrew \"git\" # host\nbrew \"jq\"\nbrew \"node@22\"\n"
+	want := "# Generated by brewbox\nbrew \"git\"\nbrew \"jq\" # isolated\nbrew \"node@22\" # isolated\n"
 	stdout, stderr := assertRun(t, []string{"export", "--brewfile"}, 0)
 	if stderr != "" {
 		t.Fatalf("export stdout wrote unexpected stderr: %q", stderr)

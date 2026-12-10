@@ -171,6 +171,9 @@ func TestInstallIsolatedUsesPinnedTapWhenExtractedFormulaExists(t *testing.T) {
 			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
 				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
 			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "jq@1.7.1"}) {
+				return nil, errors.New("not in core")
+			}
 			if cmd.Name == brewPath && slices.Equal(cmd.Args, []string{"list", "--formula", "jq@1.7.1"}) {
 				return nil, errors.New("not installed")
 			}
@@ -184,7 +187,7 @@ func TestInstallIsolatedUsesPinnedTapWhenExtractedFormulaExists(t *testing.T) {
 	m.Packages["jq"] = manifest.Package{Source: manifest.SourceIsolated, Version: "1.7.1"}
 
 	var out bytes.Buffer
-	if err := p.Install(context.Background(), m, &out); err != nil {
+	if err := p.Install(context.Background(), m, false, &out); err != nil {
 		t.Fatalf("Install failed: %v", err)
 	}
 

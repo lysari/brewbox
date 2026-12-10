@@ -7,13 +7,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"brewbox/internal/manifest"
 	"brewbox/internal/prefix"
 )
 
 const doctorUsageText = `Usage: brewbox doctor
 
-Diagnose host Homebrew, prefix health, package drift, and bottle relocatability
+Diagnose host Homebrew, shims, prefix health, package drift, and bottle relocatability
 
 Flags:
   -h, --help  Show help
@@ -76,11 +75,7 @@ func writeDoctorReport(w io.Writer, report *prefix.DoctorReport) error {
 	}
 
 	if report.Status != nil {
-		prefixState := "not bootstrapped"
-		if report.Status.Bootstrapped {
-			prefixState = "bootstrapped"
-		}
-		if _, err := fmt.Fprintf(w, "[ok] prefix: %s (%s, mode: %s)\n", report.Status.PrefixDir, prefixState, report.Status.Mode); err != nil {
+		if _, err := fmt.Fprintf(w, "[ok] prefix: %s (%s, mode: %s)\n", report.Status.PrefixDir, report.Status.PrefixState(), report.Status.Mode); err != nil {
 			return err
 		}
 		for _, pkg := range report.Status.Packages {
@@ -90,7 +85,7 @@ func writeDoctorReport(w io.Writer, report *prefix.DoctorReport) error {
 				}
 			}
 		}
-		if report.Status.Mode == manifest.ModeStrict && report.Status.HostShimsExist {
+		if report.Status.HostShimsExist {
 			if _, err := fmt.Fprintf(w, "[ok] host shims: %s\n", filepath.Join(report.Status.PrefixDir, prefix.HostShimsDirName)); err != nil {
 				return err
 			}

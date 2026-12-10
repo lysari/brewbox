@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -80,11 +81,11 @@ func TestLoadRootManifest(t *testing.T) {
 	if m.Version != 1 {
 		t.Errorf("Version = %d, want 1", m.Version)
 	}
-	if m.Packages["jq"] != (Package{Source: SourceIsolated}) {
-		t.Errorf("jq = %+v, want isolated", m.Packages["jq"])
+	if m.Packages["jq"] != (Package{Source: SourceHost}) {
+		t.Errorf("jq = %+v, want host", m.Packages["jq"])
 	}
-	if m.Packages["node"] != (Package{Source: SourceIsolated, Version: "22"}) {
-		t.Errorf("node = %+v, want isolated v22", m.Packages["node"])
+	if m.Packages["node"] != (Package{Source: SourceHost, Version: "22"}) {
+		t.Errorf("node = %+v, want host v22", m.Packages["node"])
 	}
 	if m.Packages["git"] != (Package{Source: SourceHost}) {
 		t.Errorf("git = %+v, want host", m.Packages["git"])
@@ -104,10 +105,13 @@ func TestValidateErrors(t *testing.T) {
 	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"   ": "val"}}, "env variable name cannot be empty")
 	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"FOO=BAR": "val"}}, "cannot contain '=' or whitespace")
 	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Env: map[string]string{"FOO BAR": "val"}}, "cannot contain '=' or whitespace")
-	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"": "echo hi"}}, "script name cannot be empty")
-	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"  ": "echo hi"}}, "script name cannot be empty")
-	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"test": ""}}, "command cannot be empty")
-	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]string{"test": " \t\n "}}, "command cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"": {"echo hi"}}}, "script name cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"  ": {"echo hi"}}}, "script name cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"test": nil}}, "command cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"test": {}}}, "command cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"test": {""}}}, "command cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"test": {" \t\n "}}}, "command cannot be empty")
+	assertValidateError(t, &Manifest{Version: CurrentVersion, Packages: map[string]Package{}, Scripts: map[string]Script{"test": {"echo ok", "  "}}}, "command cannot be empty")
 }
 
 func TestSaveAndLoadEnvAndScriptsRoundTrip(t *testing.T) {
@@ -117,13 +121,26 @@ func TestSaveAndLoadEnvAndScriptsRoundTrip(t *testing.T) {
 		"APP_ENV":   "development",
 		"EMPTY_VAL": "",
 	}
-	want.Scripts = map[string]string{
-		"init_hook": "echo ready",
-		"test":      "go test ./...",
+	want.Scripts = map[string]Script{
+		"init_hook": {"echo ready"},
+		"test":      {"go test ./..."},
+		"lan":       {"echo step1", "echo step2"},
 	}
 
 	if err := Save(path, want); err != nil {
 		t.Fatalf("Save() failed: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile() failed: %v", err)
+	}
+	rawJSON := string(rawBytes)
+	if !strings.Contains(rawJSON, `"init_hook": "echo ready"`) {
+		t.Errorf("single-command script did not marshal as JSON string:\n%s", rawJSON)
+	}
+	if !strings.Contains(rawJSON, "\"lan\": [\n") {
+		t.Errorf("multi-command script did not marshal as JSON array:\n%s", rawJSON)
 	}
 
 	got, err := Load(path)
@@ -144,24 +161,70 @@ func TestSaveAndLoadEnvAndScriptsRoundTrip(t *testing.T) {
 		t.Fatalf("len(Scripts) = %d, want %d", len(got.Scripts), len(want.Scripts))
 	}
 	for k, v := range want.Scripts {
-		if gotVal, ok := got.Scripts[k]; !ok || gotVal != v {
+		if gotVal, ok := got.Scripts[k]; !ok || !slices.Equal(gotVal, v) {
 			t.Errorf("Scripts[%q] = (%q, %v), want (%q, true)", k, gotVal, ok, v)
 		}
 	}
 }
 
+func TestLoadScriptFormatsAndErrors(t *testing.T) {
+	validPath := filepath.Join(t.TempDir(), FileName)
+	validRaw := `{
+  "version": 1,
+  "packages": {},
+  "scripts": {
+    "single": "echo hi",
+    "lan": ["echo one", "echo two"]
+  }
+}`
+	if err := os.WriteFile(validPath, []byte(validRaw), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	m, err := Load(validPath)
+	if err != nil {
+		t.Fatalf("Load(valid scripts) failed: %v", err)
+	}
+	if !slices.Equal(m.Scripts["single"], Script{"echo hi"}) {
+		t.Errorf("Scripts[single] = %q, want [echo hi]", m.Scripts["single"])
+	}
+	if !slices.Equal(m.Scripts["lan"], Script{"echo one", "echo two"}) {
+		t.Errorf("Scripts[lan] = %q, want [echo one echo two]", m.Scripts["lan"])
+	}
+
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": 123}}`, "script must be a string or an array of strings")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": {"cmd": "echo hi"}}}`, "script must be a string or an array of strings")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": null}}`, "script must be a string or an array of strings")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": true}}`, "script must be a string or an array of strings")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": ["echo ok", 42]}}`, "script array entries must be strings")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": ["echo ok", null]}}`, "script array entries must be strings")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": []}}`, "command cannot be empty")
+	assertLoadError(t, `{"version": 1, "packages": {}, "scripts": {"bad": ["echo ok", "   "]}}`, "command cannot be empty")
+}
+
+func assertLoadError(t *testing.T, rawJSON, wantSub string) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), FileName)
+	if err := os.WriteFile(p, []byte(rawJSON), 0o644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	_, err := Load(p)
+	if err == nil || !strings.Contains(err.Error(), wantSub) {
+		t.Fatalf("Load(%s) error = %v, want substring %q", rawJSON, err, wantSub)
+	}
+}
+
 func TestManifestMode(t *testing.T) {
 	var nilManifest *Manifest
-	if got := nilManifest.EffectiveMode(); got != ModeRelaxed {
-		t.Errorf("nil.EffectiveMode() = %q, want %q", got, ModeRelaxed)
+	if got := nilManifest.EffectiveMode(); got != ModeStrict {
+		t.Errorf("nil.EffectiveMode() = %q, want %q", got, ModeStrict)
 	}
 
 	omitted := Default("demo")
 	if omitted.Mode != "" {
 		t.Errorf("Default().Mode = %q, want empty", omitted.Mode)
 	}
-	if got := omitted.EffectiveMode(); got != ModeRelaxed {
-		t.Errorf("omitted.EffectiveMode() = %q, want %q", got, ModeRelaxed)
+	if got := omitted.EffectiveMode(); got != ModeStrict {
+		t.Errorf("omitted.EffectiveMode() = %q, want %q", got, ModeStrict)
 	}
 
 	relaxedPath := filepath.Join(t.TempDir(), FileName)
@@ -293,9 +356,9 @@ func TestMerge(t *testing.T) {
 			"SHARED":   "from-global",
 			"CONFLICT": "global-val",
 		},
-		Scripts: map[string]string{
-			"fmt":  "gofmt -w .",
-			"test": "echo global-test",
+		Scripts: map[string]Script{
+			"fmt":  {"gofmt -w ."},
+			"test": {"echo global-step1", "echo global-step2"},
 		},
 	}
 	override := &Manifest{
@@ -309,9 +372,9 @@ func TestMerge(t *testing.T) {
 			"CONFLICT": "project-val",
 			"LOCAL":    "1",
 		},
-		Scripts: map[string]string{
-			"test":  "go test ./...",
-			"build": "go build ./...",
+		Scripts: map[string]Script{
+			"test":  {"go test ./..."},
+			"build": {"go vet ./...", "go build ./..."},
 		},
 	}
 
@@ -331,7 +394,9 @@ func TestMerge(t *testing.T) {
 	if merged.Env["SHARED"] != "from-global" || merged.Env["CONFLICT"] != "project-val" || merged.Env["LOCAL"] != "1" {
 		t.Errorf("merged.Env = %+v, unexpected entries", merged.Env)
 	}
-	if merged.Scripts["fmt"] != "gofmt -w ." || merged.Scripts["test"] != "go test ./..." || merged.Scripts["build"] != "go build ./..." {
+	if !slices.Equal(merged.Scripts["fmt"], Script{"gofmt -w ."}) ||
+		!slices.Equal(merged.Scripts["test"], Script{"go test ./..."}) ||
+		!slices.Equal(merged.Scripts["build"], Script{"go vet ./...", "go build ./..."}) {
 		t.Errorf("merged.Scripts = %+v, unexpected entries", merged.Scripts)
 	}
 
@@ -343,7 +408,9 @@ func TestMerge(t *testing.T) {
 
 	merged.Packages["rg"] = Package{Source: SourceIsolated}
 	merged.Env["MUTATED"] = "yes"
-	merged.Scripts["mutated"] = "true"
+	merged.Scripts["mutated"] = Script{"true"}
+	merged.Scripts["fmt"][0] = "mutated-base"
+	merged.Scripts["build"][0] = "mutated-override"
 	if _, ok := base.Packages["rg"]; ok {
 		t.Errorf("base.Packages was mutated")
 	}
@@ -361,6 +428,12 @@ func TestMerge(t *testing.T) {
 	}
 	if _, ok := override.Scripts["mutated"]; ok {
 		t.Errorf("override.Scripts was mutated")
+	}
+	if base.Scripts["fmt"][0] != "gofmt -w ." {
+		t.Errorf("base.Scripts[fmt] slice was mutated: %q", base.Scripts["fmt"])
+	}
+	if override.Scripts["build"][0] != "go vet ./..." {
+		t.Errorf("override.Scripts[build] slice was mutated: %q", override.Scripts["build"])
 	}
 
 	nilBaseMerged := Merge(nil, override)
@@ -390,6 +463,6 @@ func assertExampleManifest(t *testing.T, dir, wantMode string) {
 
 func TestExampleManifestsLoad(t *testing.T) {
 	assertExampleManifest(t, "hybrid", ModeStrict)
-	assertExampleManifest(t, "node", ModeRelaxed)
-	assertExampleManifest(t, "python", ModeRelaxed)
+	assertExampleManifest(t, "node", ModeStrict)
+	assertExampleManifest(t, "python", ModeStrict)
 }

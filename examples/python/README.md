@@ -1,14 +1,6 @@
 # Python Example
 
-Demonstrates declaring `python@3.12` as a `host` package (its Homebrew bottle is not relocatable into a custom prefix without building from source) while isolating fast CLI tools (`ripgrep`, `jq`) inside `.brewbox/`.
-
-## Prerequisites
-
-Install `python@3.12` on host Homebrew if it is not already present:
-
-```sh
-brew install python@3.12
-```
+Demonstrates declaring `python@3.12`, `ripgrep`, and `jq` using the default `host` source and `strict` mode. `brewbox install` auto-installs any missing prebuilt bottles (`--force-bottle`, zero source compiles) and exposes them through `.brewbox/host-shims/` — no manual `brew install` prerequisite is needed.
 
 ## Usage
 

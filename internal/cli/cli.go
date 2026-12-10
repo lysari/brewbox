@@ -22,10 +22,10 @@ Usage:
 
 Commands:
   init        Create brewbox.json, initialize .brewbox/, and update .gitignore
-  add         Add a package to brewbox.json and install or verify it
+  add         Add a package to brewbox.json and install it
   pin         Extract and pin an exact formula version into .brewbox/tap/
-  remove      Remove a package from brewbox.json and uninstall if isolated
-  install     Reconcile .brewbox/ with brewbox.json and verify host packages
+  remove      Remove a package from brewbox.json and its shim (or uninstall if isolated)
+  install     Reconcile .brewbox/ and host Homebrew packages with brewbox.json
   update      Upgrade isolated packages in .brewbox/ and refresh brewbox.lock
   shell       Start an interactive subshell with the project environment
   shellenv    Print POSIX shell export commands for the project environment
@@ -33,8 +33,8 @@ Commands:
   generate    Generate integration files for tools like direnv
   import      Import Homebrew formulas from a Brewfile into brewbox.json
   export      Export brewbox.json packages to a Brewfile
-  status      Show active prefix, mode, declared packages, and drift
-  doctor      Diagnose host Homebrew, prefix health, and relocatability
+  status      Show active prefix, mode, shims, declared packages, and drift
+  doctor      Diagnose host Homebrew, shims, prefix health, and relocatability
   clean       Prune unused isolated packages or reset .brewbox/
   global      Manage user-wide default packages and config
   completion  Generate shell completion scripts for zsh, bash, or fish
@@ -50,7 +50,7 @@ type outputStreams struct {
 }
 
 type packageManager interface {
-	Add(ctx context.Context, name string, pkg manifest.Package, out io.Writer) error
+	Add(ctx context.Context, name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error
 	Remove(ctx context.Context, name string, pkg manifest.Package, out io.Writer) error
 	SyncHostShims(ctx context.Context, m *manifest.Manifest) error
 }
@@ -70,7 +70,7 @@ var newPrefixInspector = func(dir string) prefixInspector {
 }
 
 type prefixInstaller interface {
-	Install(ctx context.Context, m *manifest.Manifest, out io.Writer) error
+	Install(ctx context.Context, m *manifest.Manifest, allowSourceBuild bool, out io.Writer) error
 	ResolveLock(ctx context.Context, m *manifest.Manifest) (*lockfile.Lockfile, error)
 	VerifyLockedBottles(ctx context.Context, lf *lockfile.Lockfile) error
 }

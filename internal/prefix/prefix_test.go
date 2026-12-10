@@ -212,6 +212,12 @@ func TestInstallIsolatedIdempotentAndEnv(t *testing.T) {
 			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
 				return []byte(hostCache + "\n"), nil
 			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"deps", "node@22"}) {
+				return []byte(""), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"info", "--json=v2", "node@22"}) {
+				return []byte(`{"formulae":[{"name":"node@22","bottle":{"stable":{"files":{"arm64_sequoia":{"cellar":":any"},"sequoia":{"cellar":":any"}}}}}]}`), nil
+			}
 			if cmd.Name == brewPath && slices.Equal(cmd.Args, []string{"list", "--formula", "jq"}) {
 				return []byte("jq\n"), nil
 			}
@@ -241,7 +247,7 @@ func TestInstallIsolatedIdempotentAndEnv(t *testing.T) {
 
 	p := newTestPrefix(projectDir, runner)
 	var out bytes.Buffer
-	if err := p.Install(context.Background(), m, &out); err != nil {
+	if err := p.Install(context.Background(), m, false, &out); err != nil {
 		t.Fatalf("Install failed: %v", err)
 	}
 
@@ -270,8 +276,19 @@ func TestInstallIsolatedIdempotentAndEnv(t *testing.T) {
 	assertHasBrewEnv(t, runner.streams[0], hostCache)
 }
 
-func TestInstallAggregatesMissingHostPackages(t *testing.T) {
+func TestInstallAutoInstallsMissingHostPackages(t *testing.T) {
 	projectDir := t.TempDir()
+	kegBase := t.TempDir()
+	for _, name := range []string{"docker", "gh", "ripgrep"} {
+		binDir := filepath.Join(kegBase, name, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+	}
+
 	runner := &fakeRunner{
 		onRun: func(cmd Command) ([]byte, error) {
 			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
@@ -286,8 +303,16 @@ func TestInstallAggregatesMissingHostPackages(t *testing.T) {
 			if cmd.Name == "/opt/homebrew/bin/brew" && len(cmd.Args) == 3 && cmd.Args[0] == "list" {
 				return []byte("Error: No such keg"), errors.New("exit status 1")
 			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && len(cmd.Args) == 2 && cmd.Args[0] == "--prefix" {
+				return []byte(filepath.Join(kegBase, cmd.Args[1]) + "\n"), nil
+			}
 			t.Fatalf("unexpected Run command: %+v", cmd)
 			return nil, nil
+		},
+		onStream: func(cmd Command, out io.Writer) error {
+			assertHasHostInstallEnv(t, cmd)
+			_, err := io.WriteString(out, "==> Pouring "+cmd.Args[len(cmd.Args)-1]+"\n")
+			return err
 		},
 	}
 
@@ -302,25 +327,27 @@ func TestInstallAggregatesMissingHostPackages(t *testing.T) {
 
 	p := newTestPrefix(projectDir, runner)
 	var out bytes.Buffer
-	err := p.Install(context.Background(), m, &out)
-	if err == nil {
-		t.Fatal("Install succeeded, want MissingHostPackagesError")
+	if err := p.Install(context.Background(), m, false, &out); err != nil {
+		t.Fatalf("Install failed: %v", err)
 	}
 
-	var missingErr *MissingHostPackagesError
-	if !errors.As(err, &missingErr) {
-		t.Fatalf("err type = %T (%v), want *MissingHostPackagesError", err, err)
+	if len(runner.streams) != 2 {
+		t.Fatalf("got %d RunStream calls, want 2 (gh, ripgrep)", len(runner.streams))
 	}
-	wantMissing := []string{"gh", "ripgrep"}
-	if !slices.Equal(missingErr.Packages, wantMissing) {
-		t.Errorf("missing packages = %v, want %v", missingErr.Packages, wantMissing)
+	wantGH := []string{"install", "--formula", "--force-bottle", "--yes", "gh"}
+	if !slices.Equal(runner.streams[0].Args, wantGH) {
+		t.Errorf("first install args = %v, want %v", runner.streams[0].Args, wantGH)
 	}
-	if !strings.Contains(err.Error(), "brew install gh") || !strings.Contains(err.Error(), "brew install ripgrep") {
-		t.Errorf("error message = %q, want brew install hints for gh and ripgrep", err.Error())
+	wantRG := []string{"install", "--formula", "--force-bottle", "--yes", "ripgrep"}
+	if !slices.Equal(runner.streams[1].Args, wantRG) {
+		t.Errorf("second install args = %v, want %v", runner.streams[1].Args, wantRG)
 	}
 	if len(runner.pipes) != 0 {
 		t.Errorf("host-only manifest should not bootstrap .brewbox/, got %d pipes", len(runner.pipes))
 	}
+	assertSymlinkTarget(t, filepath.Join(p.HostShimsDir(), "docker"), filepath.Join(kegBase, "docker", "bin", "docker"))
+	assertSymlinkTarget(t, filepath.Join(p.HostShimsDir(), "gh"), filepath.Join(kegBase, "gh", "bin", "gh"))
+	assertSymlinkTarget(t, filepath.Join(p.HostShimsDir(), "ripgrep"), filepath.Join(kegBase, "ripgrep", "bin", "ripgrep"))
 }
 
 func TestFindHostBrewFallback(t *testing.T) {
@@ -407,7 +434,7 @@ func TestAddIsolatedFreshAndAlreadyInstalled(t *testing.T) {
 	pkg := manifest.Package{Source: manifest.SourceIsolated, Version: "22"}
 
 	var firstOut bytes.Buffer
-	if err := p.Add(context.Background(), "node", pkg, &firstOut); err != nil {
+	if err := p.Add(context.Background(), "node", pkg, false, &firstOut); err != nil {
 		t.Fatalf("first Add failed: %v", err)
 	}
 	wantFirstOut := "Bootstrapping .brewbox/...\n" +
@@ -425,7 +452,7 @@ func TestAddIsolatedFreshAndAlreadyInstalled(t *testing.T) {
 	}
 
 	var secondOut bytes.Buffer
-	if err := p.Add(context.Background(), "node", pkg, &secondOut); err != nil {
+	if err := p.Add(context.Background(), "node", pkg, false, &secondOut); err != nil {
 		t.Fatalf("second Add failed: %v", err)
 	}
 	if secondOut.String() != "  isolated node@22: already installed\n" {
@@ -439,7 +466,7 @@ func TestAddIsolatedFreshAndAlreadyInstalled(t *testing.T) {
 	}
 }
 
-func TestAddHostPresentAndMissing(t *testing.T) {
+func TestAddHostPresentAndAutoInstall(t *testing.T) {
 	projectDir := t.TempDir()
 	runner := &fakeRunner{
 		onRun: func(cmd Command) ([]byte, error) {
@@ -458,32 +485,37 @@ func TestAddHostPresentAndMissing(t *testing.T) {
 			t.Fatalf("unexpected Run command: %+v", cmd)
 			return nil, nil
 		},
+		onStream: func(cmd Command, out io.Writer) error {
+			assertHasHostInstallEnv(t, cmd)
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"install", "--formula", "--force-bottle", "--yes", "ripgrep"}) {
+				_, err := io.WriteString(out, "==> Pouring ripgrep\n")
+				return err
+			}
+			t.Fatalf("unexpected RunStream command: %+v", cmd)
+			return nil
+		},
 	}
 
 	p := newTestPrefix(projectDir, runner)
 
 	var okOut bytes.Buffer
-	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceHost}, &okOut); err != nil {
+	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceHost}, false, &okOut); err != nil {
 		t.Fatalf("Add(host present) failed: %v", err)
 	}
 	if okOut.String() != "  host git: ok\n" {
 		t.Errorf("stdout = %q, want %q", okOut.String(), "  host git: ok\n")
 	}
 
-	var missingOut bytes.Buffer
-	err := p.Add(context.Background(), "ripgrep", manifest.Package{Source: manifest.SourceHost}, &missingOut)
-	if err == nil {
-		t.Fatal("Add(host missing) succeeded, want MissingHostPackagesError")
+	var installOut bytes.Buffer
+	if err := p.Add(context.Background(), "ripgrep", manifest.Package{Source: manifest.SourceHost}, false, &installOut); err != nil {
+		t.Fatalf("Add(host missing) failed: %v", err)
 	}
-	var missingErr *MissingHostPackagesError
-	if !errors.As(err, &missingErr) {
-		t.Fatalf("err type = %T (%v), want *MissingHostPackagesError", err, err)
+	wantInstallOut := "Installing ripgrep on host Homebrew...\n==> Pouring ripgrep\n  host ripgrep: installed\n"
+	if installOut.String() != wantInstallOut {
+		t.Errorf("stdout = %q, want %q", installOut.String(), wantInstallOut)
 	}
-	if !slices.Equal(missingErr.Packages, []string{"ripgrep"}) {
-		t.Errorf("missing packages = %v, want [ripgrep]", missingErr.Packages)
-	}
-	if !strings.Contains(err.Error(), "brew install ripgrep") {
-		t.Errorf("error = %q, want brew install ripgrep hint", err.Error())
+	if len(runner.streams) != 1 {
+		t.Fatalf("got %d RunStream calls, want 1", len(runner.streams))
 	}
 	if len(runner.pipes) != 0 {
 		t.Errorf("host Add should not bootstrap .brewbox/, got %d pipes", len(runner.pipes))
@@ -650,9 +682,12 @@ func TestPrefixEnvFreshAndDeduplicated(t *testing.T) {
 	}
 	first := p.Env(base)
 
-	wantPath := strings.Join([]string{p.BinDir(), p.SbinDir(), "/usr/local/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	wantPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/usr/bin", "/bin"}, string(os.PathListSeparator))
 	if gotPath, ok := findEnvValue(first, "PATH"); !ok || gotPath != wantPath {
 		t.Errorf("first PATH = (%q, %v), want (%q, true)", gotPath, ok, wantPath)
+	}
+	if gotMode, ok := findEnvValue(first, EnvModeVar); !ok || gotMode != manifest.ModeStrict {
+		t.Errorf("%s = (%q, %v), want (%q, true)", EnvModeVar, gotMode, ok, manifest.ModeStrict)
 	}
 	if gotActive, ok := findEnvValue(first, EnvActiveVar); !ok || gotActive != "1" {
 		t.Errorf("%s = (%q, %v), want (1, true)", EnvActiveVar, gotActive, ok)
@@ -676,7 +711,7 @@ func TestPrefixEnvEmptyPath(t *testing.T) {
 	p := New(projectDir)
 
 	got := p.Env([]string{"USER=dev"})
-	wantPath := strings.Join([]string{p.BinDir(), p.SbinDir()}, string(os.PathListSeparator))
+	wantPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/usr/bin", "/bin", "/usr/sbin", "/sbin"}, string(os.PathListSeparator))
 	if gotPath, ok := findEnvValue(got, "PATH"); !ok || gotPath != wantPath {
 		t.Errorf("PATH = (%q, %v), want (%q, true)", gotPath, ok, wantPath)
 	}
@@ -785,7 +820,7 @@ func TestStreamedCommandErrorsDoNotDuplicateOutput(t *testing.T) {
 	p := newTestPrefix(projectDir, runner)
 
 	var addOut bytes.Buffer
-	err := p.Add(context.Background(), "badpkg", manifest.Package{Source: manifest.SourceIsolated}, &addOut)
+	err := p.Add(context.Background(), "badpkg", manifest.Package{Source: manifest.SourceIsolated}, false, &addOut)
 	if !errors.Is(err, installErr) {
 		t.Fatalf("Add err = %v, want wrapped %v", err, installErr)
 	}
@@ -927,14 +962,13 @@ func TestSyncHostShimsStrictAndRelaxed(t *testing.T) {
 		t.Errorf("remaining shim git missing after re-sync: %v", err)
 	}
 
-	// Switching to relaxed mode removes host-shims/ completely.
+	// Switching to relaxed mode still syncs host-shims/ so keg-only versioned
+	// formulas remain on PATH.
 	strictManifest.Mode = manifest.ModeRelaxed
 	if err := p.SyncHostShims(context.Background(), strictManifest); err != nil {
 		t.Fatalf("SyncHostShims(relaxed) failed: %v", err)
 	}
-	if _, err := os.Stat(shimsDir); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("host-shims dir should be removed in relaxed mode, stat err=%v", err)
-	}
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "git"), gitBin)
 }
 
 func TestEnvForModeStrictAndRelaxed(t *testing.T) {
@@ -983,11 +1017,13 @@ func TestEnvForModeStrictAndRelaxed(t *testing.T) {
 		t.Errorf("strict fallback PATH = %q, want %q", gotPath, wantFallbackPath)
 	}
 
-	// Relaxed mode preserves global Homebrew dirs and sets BREWBOX_MODE=relaxed.
+	// Relaxed mode preserves global Homebrew dirs, includes host-shims after bin/sbin,
+	// and sets BREWBOX_MODE=relaxed.
 	relaxedEnv := p.EnvForMode(base, manifest.ModeRelaxed)
 	wantRelaxedPath := strings.Join([]string{
 		p.BinDir(),
 		p.SbinDir(),
+		p.HostShimsDir(),
 		"/opt/homebrew/bin",
 		"/opt/homebrew/sbin",
 		"/usr/local/bin",
@@ -1001,6 +1037,15 @@ func TestEnvForModeStrictAndRelaxed(t *testing.T) {
 	}
 	if gotMode, ok := findEnvValue(relaxedEnv, EnvModeVar); !ok || gotMode != manifest.ModeRelaxed {
 		t.Errorf("%s = (%q, %v), want (%q, true)", EnvModeVar, gotMode, ok, manifest.ModeRelaxed)
+	}
+
+	// Empty mode defaults to strict.
+	defaultEnv := p.EnvForMode(base, "")
+	if gotMode, _ := findEnvValue(defaultEnv, EnvModeVar); gotMode != manifest.ModeStrict {
+		t.Errorf("empty mode %s = %q, want %q", EnvModeVar, gotMode, manifest.ModeStrict)
+	}
+	if gotPath, _ := findEnvValue(defaultEnv, "PATH"); gotPath != wantStrictPath {
+		t.Errorf("empty mode PATH = %q, want %q", gotPath, wantStrictPath)
 	}
 }
 
@@ -1019,6 +1064,17 @@ func assertHasHostQueryEnv(t *testing.T, cmd Command) {
 	t.Helper()
 	if !slices.Contains(cmd.Env, "HOMEBREW_NO_AUTO_UPDATE=1") || !slices.Contains(cmd.Env, "HOMEBREW_NO_ENV_HINTS=1") {
 		t.Errorf("command %v missing quiet host query env vars: %v", cmd.Args, cmd.Env)
+	}
+}
+
+func assertHasHostInstallEnv(t *testing.T, cmd Command) {
+	t.Helper()
+	hasRequired := slices.Contains(cmd.Env, "HOMEBREW_NO_ASK=1") &&
+		slices.Contains(cmd.Env, "HOMEBREW_NO_AUTO_UPDATE=1") &&
+		slices.Contains(cmd.Env, "HOMEBREW_NO_ENV_HINTS=1") &&
+		slices.Contains(cmd.Env, "HOMEBREW_NO_INSTALL_CLEANUP=1")
+	if !hasRequired {
+		t.Errorf("command %v missing required host install env vars: %v", cmd.Args, cmd.Env)
 	}
 }
 
@@ -1256,18 +1312,9 @@ func TestSelectMacOSBottleByArch(t *testing.T) {
 	}
 }
 
-func TestAddIsolatedWarnsBeforeInstall(t *testing.T) {
+func TestIsolatedSourceBuildGuardInAddAndInstall(t *testing.T) {
 	projectDir := t.TempDir()
 	brewPath := filepath.Join(projectDir, DirName, "bin", "brew")
-	if err := os.MkdirAll(filepath.Dir(brewPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll failed: %v", err)
-	}
-	if err := os.WriteFile(brewPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
-	}
-
-	var out bytes.Buffer
-	var sawWarningBeforeInstall bool
 
 	runner := &fakeRunner{
 		onRun: func(cmd Command) ([]byte, error) {
@@ -1296,40 +1343,63 @@ func TestAddIsolatedWarnsBeforeInstall(t *testing.T) {
 			return nil, nil
 		},
 		onStream: func(cmd Command, w io.Writer) error {
-			sawWarningBeforeInstall = strings.Contains(out.String(), "Warning:") && strings.Contains(out.String(), "Tip:")
 			_, err := io.WriteString(w, "==> Installing\n")
 			return err
+		},
+		onPipe: func(src, dst Command) error {
+			if err := os.MkdirAll(filepath.Dir(brewPath), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(brewPath, []byte("#!/bin/sh\n"), 0o755)
 		},
 	}
 
 	p := newTestPrefix(projectDir, runner)
+	var out bytes.Buffer
 
-	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceIsolated}, &out); err != nil {
-		t.Fatalf("Add(git) failed: %v", err)
+	// Add refuses direct non-relocatable formula without bootstrapping or installing.
+	err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceIsolated}, false, &out)
+	var nonRelocErr *NonRelocatableFormulaError
+	if !errors.As(err, &nonRelocErr) {
+		t.Fatalf("Add(git) err = %v, want *NonRelocatableFormulaError", err)
 	}
-	if !sawWarningBeforeInstall {
-		t.Errorf("expected relocatability warning before brew install ran, output=%q", out.String())
+	if !strings.Contains(err.Error(), "git has a non-relocatable bottle") || !strings.Contains(err.Error(), "--allow-source-build") || !strings.Contains(err.Error(), "host") {
+		t.Errorf("Add(git) err = %q, want actionable host / --allow-source-build guidance", err.Error())
 	}
-	if !strings.Contains(out.String(), "Warning: git has a non-relocatable bottle") {
-		t.Errorf("missing direct non-relocatable warning in output=%q", out.String())
-	}
-	if !strings.Contains(out.String(), "brewbox add git --host") {
-		t.Errorf("missing --host tip in output=%q", out.String())
+	if len(runner.pipes) != 0 || len(runner.streams) != 0 {
+		t.Fatalf("Add(git) should not bootstrap or install when refused, pipes=%d streams=%d", len(runner.pipes), len(runner.streams))
 	}
 
-	out.Reset()
-	sawWarningBeforeInstall = false
-	if err := p.Add(context.Background(), "node", manifest.Package{Source: manifest.SourceIsolated, Version: "22"}, &out); err != nil {
-		t.Fatalf("Add(node@22) failed: %v", err)
+	// Install refuses transitive non-relocatable dependency without allowSourceBuild.
+	m := &manifest.Manifest{
+		Version: manifest.CurrentVersion,
+		Packages: map[string]manifest.Package{
+			"node": {Source: manifest.SourceIsolated, Version: "22"},
+		},
 	}
-	if !sawWarningBeforeInstall {
-		t.Errorf("expected relocatability warning before brew install ran, output=%q", out.String())
+	err = p.Install(context.Background(), m, false, &out)
+	if !errors.As(err, &nonRelocErr) {
+		t.Fatalf("Install(node@22) err = %v, want *NonRelocatableFormulaError", err)
 	}
-	if !strings.Contains(out.String(), "Warning: node@22 has a non-relocatable dependency (openssl@3)") {
-		t.Errorf("missing transitive dependency warning in output=%q", out.String())
+	if !strings.Contains(err.Error(), "node@22 has a non-relocatable dependency (openssl@3)") {
+		t.Errorf("Install(node@22) err = %q, want dependency mention", err.Error())
 	}
-	if !strings.Contains(out.String(), "brewbox add node --version 22 --host") {
-		t.Errorf("missing versioned --host tip in output=%q", out.String())
+	if len(runner.streams) != 0 {
+		t.Fatalf("Install(node@22) should not install when refused, streams=%d", len(runner.streams))
+	}
+
+	// Passing allowSourceBuild=true bypasses the guard and installs.
+	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceIsolated}, true, &out); err != nil {
+		t.Fatalf("Add(git, allowSourceBuild=true) failed: %v", err)
+	}
+	if len(runner.streams) != 1 {
+		t.Fatalf("got %d streams after Add(allowSourceBuild=true), want 1", len(runner.streams))
+	}
+	if err := p.Install(context.Background(), m, true, &out); err != nil {
+		t.Fatalf("Install(node@22, allowSourceBuild=true) failed: %v", err)
+	}
+	if len(runner.streams) != 2 {
+		t.Fatalf("got %d streams after Install(allowSourceBuild=true), want 2", len(runner.streams))
 	}
 }
 
@@ -1372,7 +1442,7 @@ func TestAddIsolatedProceedsWhenRelocatabilityCheckFails(t *testing.T) {
 
 	p := newTestPrefix(projectDir, runner)
 	var out bytes.Buffer
-	if err := p.Add(context.Background(), "jq", manifest.Package{Source: manifest.SourceIsolated}, &out); err != nil {
+	if err := p.Add(context.Background(), "jq", manifest.Package{Source: manifest.SourceIsolated}, false, &out); err != nil {
 		t.Fatalf("Add(jq) failed when CheckRelocatability errored: %v", err)
 	}
 	if strings.Contains(out.String(), "Warning:") {
@@ -1403,7 +1473,7 @@ func TestAddHostSkipsRelocatabilityCheck(t *testing.T) {
 
 	p := newTestPrefix(projectDir, runner)
 	var out bytes.Buffer
-	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceHost}, &out); err != nil {
+	if err := p.Add(context.Background(), "git", manifest.Package{Source: manifest.SourceHost}, false, &out); err != nil {
 		t.Fatalf("Add(host) failed: %v", err)
 	}
 	for _, cmd := range runner.runs {
@@ -1452,7 +1522,7 @@ func TestEnvForManifestInjectsOverridesAndKeepsAuthoritativeVars(t *testing.T) {
 	if !slices.Contains(gotRelaxed, "HOME=/Users/dev") {
 		t.Errorf("relaxed env dropped HOME: %v", gotRelaxed)
 	}
-	wantRelaxedPath := strings.Join([]string{p.BinDir(), p.SbinDir(), "/opt/homebrew/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	wantRelaxedPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/opt/homebrew/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
 	if val, ok := findEnvValue(gotRelaxed, "PATH"); !ok || val != wantRelaxedPath {
 		t.Errorf("relaxed PATH = (%q, %v), want (%q, true)", val, ok, wantRelaxedPath)
 	}
@@ -1495,7 +1565,7 @@ func TestEnvForManifestInjectsOverridesAndKeepsAuthoritativeVars(t *testing.T) {
 	}
 
 	gotNil := p.EnvForManifest(base, nil)
-	if val, _ := findEnvValue(gotNil, EnvModeVar); val != manifest.ModeRelaxed {
-		t.Errorf("nil manifest %s = %q, want %q", EnvModeVar, val, manifest.ModeRelaxed)
+	if val, _ := findEnvValue(gotNil, EnvModeVar); val != manifest.ModeStrict {
+		t.Errorf("nil manifest %s = %q, want %q", EnvModeVar, val, manifest.ModeStrict)
 	}
 }

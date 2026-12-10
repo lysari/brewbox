@@ -115,8 +115,8 @@ func TestStatusNotBootstrapped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status failed: %v", err)
 	}
-	if report.Bootstrapped || report.HostShimsExist || report.Mode != manifest.ModeRelaxed {
-		t.Errorf("report = %+v, want bootstrapped=false shims=false mode=relaxed", report)
+	if report.Bootstrapped || report.HostShimsExist || report.Mode != manifest.ModeStrict {
+		t.Errorf("report = %+v, want bootstrapped=false shims=false mode=strict", report)
 	}
 	if len(report.Packages) != 1 || report.Packages[0].Installed {
 		t.Errorf("Packages = %+v, want 1 uninstalled isolated package", report.Packages)
@@ -246,19 +246,80 @@ func TestDoctorReportsIssuesAndWarnings(t *testing.T) {
 	if !strings.Contains(issuesJoined, "python@3.12") || !strings.Contains(issuesJoined, `brewbox install`) {
 		t.Errorf("Issues = %v, want missing isolated package with brewbox install hint", report.Issues)
 	}
-	if !strings.Contains(issuesJoined, "postgresql@16") || !strings.Contains(issuesJoined, `brew install postgresql@16`) {
-		t.Errorf("Issues = %v, want missing host package with brew install hint", report.Issues)
+	if !strings.Contains(issuesJoined, "postgresql@16") || !strings.Contains(issuesJoined, `run "brewbox install"`) || strings.Contains(issuesJoined, "brew install postgresql@16") {
+		t.Errorf("Issues = %v, want missing host package with brewbox install hint", report.Issues)
 	}
 	if !strings.Contains(issuesJoined, "host-shims") {
-		t.Errorf("Issues = %v, want missing strict host-shims issue", report.Issues)
+		t.Errorf("Issues = %v, want missing host-shims issue", report.Issues)
 	}
 
 	warningsJoined := strings.Join(report.Warnings, "\n")
 	if !strings.Contains(warningsJoined, "tree") || !strings.Contains(warningsJoined, `brewbox clean`) {
 		t.Errorf("Warnings = %v, want drifted package warning with brewbox clean hint", report.Warnings)
 	}
-	if !strings.Contains(warningsJoined, "python@3.12") || !strings.Contains(warningsJoined, "--host") {
-		t.Errorf("Warnings = %v, want non-relocatable warning with --host hint", report.Warnings)
+	if !strings.Contains(warningsJoined, "python@3.12") || !strings.Contains(warningsJoined, "omitting --isolated") {
+		t.Errorf("Warnings = %v, want non-relocatable warning with omitting --isolated hint", report.Warnings)
+	}
+}
+
+func TestStatusPrefixState(t *testing.T) {
+	bootstrapped := StatusReport{Bootstrapped: true, Packages: []PackageStatus{{Name: "jq", Source: manifest.SourceIsolated}}}
+	if got := bootstrapped.PrefixState(); got != "bootstrapped" {
+		t.Errorf("bootstrapped PrefixState() = %q, want bootstrapped", got)
+	}
+
+	unbootstrapped := StatusReport{Bootstrapped: false, Packages: []PackageStatus{{Name: "jq", Source: manifest.SourceIsolated}}}
+	if got := unbootstrapped.PrefixState(); got != "not bootstrapped" {
+		t.Errorf("unbootstrapped isolated PrefixState() = %q, want not bootstrapped", got)
+	}
+
+	hostOnly := StatusReport{Bootstrapped: false, Packages: []PackageStatus{{Name: "ripgrep", Source: manifest.SourceHost}}}
+	if got := hostOnly.PrefixState(); got != "host-only" {
+		t.Errorf("host-only PrefixState() = %q, want host-only", got)
+	}
+
+	empty := StatusReport{Bootstrapped: false}
+	if got := empty.PrefixState(); got != "host-only" {
+		t.Errorf("empty PrefixState() = %q, want host-only", got)
+	}
+}
+
+func TestDoctorChecksHostShimsInRelaxedMode(t *testing.T) {
+	projectDir := t.TempDir()
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" {
+				switch {
+				case slices.Equal(cmd.Args, []string{"--repository"}):
+					return []byte("/opt/homebrew\n"), nil
+				case slices.Equal(cmd.Args, []string{"--cache"}):
+					return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+				case slices.Equal(cmd.Args, []string{"list", "--formula", "node@22"}):
+					return []byte("node@22\n"), nil
+				}
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	m := &manifest.Manifest{
+		Version: manifest.CurrentVersion,
+		Mode:    manifest.ModeRelaxed,
+		Packages: map[string]manifest.Package{
+			"node": {Version: "22", Source: manifest.SourceHost},
+		},
+	}
+
+	report, err := newTestPrefix(projectDir, runner).Doctor(context.Background(), m)
+	if err != nil {
+		t.Fatalf("Doctor failed: %v", err)
+	}
+	if report.Status.PrefixState() != "host-only" {
+		t.Errorf("PrefixState() = %q, want host-only", report.Status.PrefixState())
+	}
+	if len(report.Issues) != 1 || !strings.Contains(report.Issues[0], "host-shims") {
+		t.Errorf("Issues = %v, want missing host-shims issue in relaxed mode", report.Issues)
 	}
 }
 
@@ -284,8 +345,8 @@ func TestDoctorHostUnavailableReportsIssue(t *testing.T) {
 	if report.Host != nil {
 		t.Errorf("Host = %+v, want nil", report.Host)
 	}
-	if len(report.Issues) != 1 || !strings.Contains(report.Issues[0], "host Homebrew not available") {
-		t.Errorf("Issues = %v, want single host Homebrew unavailable issue", report.Issues)
+	if len(report.Issues) != 2 || !strings.Contains(report.Issues[0], "host Homebrew not available") || !strings.Contains(report.Issues[1], "host-shims") {
+		t.Errorf("Issues = %v, want host Homebrew unavailable and missing host-shims issues", report.Issues)
 	}
 }
 
@@ -392,8 +453,9 @@ func TestCleanNotBootstrapped(t *testing.T) {
 	if err := newTestPrefix(projectDir, runner).Clean(context.Background(), manifest.Default("app"), false, &out); err != nil {
 		t.Fatalf("Clean failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "Nothing to clean") {
-		t.Errorf("stdout = %q, want Nothing to clean", out.String())
+	want := "Nothing to clean (no isolated prefix in .brewbox/). Use --reset to remove .brewbox/.\n"
+	if out.String() != want {
+		t.Errorf("stdout = %q, want %q", out.String(), want)
 	}
 	if len(runner.runs) != 0 || len(runner.streams) != 0 {
 		t.Errorf("expected no commands when not bootstrapped, got runs=%d streams=%d", len(runner.runs), len(runner.streams))

@@ -8,7 +8,7 @@
   Standalone macOS CLI (Apple Silicon &amp; Intel) for per-project Homebrew package isolation.
 </p>
 
-`brewbox` gives each repository a project-local Homebrew prefix in `.brewbox/` declared in `brewbox.json`, while letting non-relocatable or shared system tools stay on host Homebrew (`"source": "host"`). It compiles to a single Go binary with zero third-party dependencies.
+`brewbox` gives each repository clean per-project Homebrew package isolation declared in `brewbox.json`. By default, it uses a **shared host Homebrew bottle store + project symlink farm** (`.brewbox/host-shims/`) in **`strict`** `PATH` mode: missing host packages auto-install as prebuilt bottles (`--force-bottle`, zero source compiles), keg-only versioned formulas like `node@22` coexist cleanly, and undeclared global Homebrew binaries are stripped from `PATH`. Opt-in isolated `.brewbox/` prefixes remain available via `--isolated` for relocatable formulas (or with `--allow-source-build`). It compiles to a single Go binary with zero third-party dependencies.
 
 ## Quick Start
 
@@ -28,15 +28,18 @@ Initialize a project, add packages, and enter the project environment:
 # Create brewbox.json, .brewbox/, and add .brewbox/ to .gitignore
 brewbox init
 
-# Add an isolated package (default), a versioned formula, and a host package
+# Add host packages (default: bottle-only install into host Homebrew + .brewbox/host-shims/)
 brewbox add jq
 brewbox add node --version 22
-brewbox add git --host
+brewbox add git
 
-# Reconcile .brewbox/, verify host packages, and write brewbox.lock
+# Or opt into a project-local .brewbox/ prefix for a relocatable formula
+brewbox add ripgrep --isolated
+
+# Auto-install missing host packages (bottles only), reconcile isolated packages, sync shims, and write brewbox.lock
 brewbox install
 
-# Enter an interactive subshell with the project PATH and env
+# Enter an interactive subshell with the project PATH and env (strict mode by default)
 brewbox shell
 
 # Or run a single command or named script without entering a subshell
@@ -56,15 +59,15 @@ Set up `brewbox` for this repository without breaking existing configuration:
    - Do not overwrite an existing `brewbox.json`; if one already exists, update it in place.
    - Otherwise run `brewbox init`, and if a `Brewfile` exists, import its formulas with `brewbox import Brewfile`.
 4. Add detected Homebrew packages with the right isolation strategy:
-   - Use `--isolated` (default) for relocatable CLI tools, passing `--version <v>` for versioned formulas (for example, `brewbox add node --version 22`).
-   - Use `--host` for non-relocatable or shared system formulas (such as `git`, `python@3.12`, or `openssl@3`) to avoid slow source builds.
+   - Use the default `--host` source for all standard and versioned formulas (for example, `brewbox add jq`, `brewbox add node --version 22`, `brewbox add python@3.12`, `brewbox add git`) — `brewbox` installs prebuilt bottles (`--force-bottle`, zero source compiles) into host Homebrew and exposes only declared packages via `.brewbox/host-shims/`.
+   - Only pass `--isolated` when a relocatable formula truly needs a project-local `.brewbox/` prefix; avoid `--allow-source-build` unless compiling from source is explicitly required.
 5. Update `brewbox.json` to configure:
    - `env` for non-secret project environment variables.
    - `scripts` for common dev/test/lint commands (and `init_hook` if helpful when entering `brewbox shell`).
-   - `"mode"`: keep `"relaxed"` by default, or set `"strict"` if isolation from global Homebrew is needed.
-6. Run `brewbox install` to reconcile `.brewbox/` and generate `brewbox.lock`.
+   - `"mode"`: keep the default `"strict"` (strips global Homebrew bin dirs from `PATH` and exposes declared packages via `.brewbox/host-shims/`), or set `"relaxed"` only if the project needs ambient global Homebrew tools on `PATH`.
+6. Run `brewbox install` to auto-install missing host bottles, reconcile any isolated packages, sync `.brewbox/host-shims/`, and generate `brewbox.lock`.
 7. Verify the setup with `brewbox doctor` and `brewbox status`, and confirm `.brewbox/` is in `.gitignore` (keeping `brewbox.json` and `brewbox.lock` tracked).
-8. Summarize the detected tools, `--isolated` vs `--host` choices, configured `env`/`scripts`/`mode`, and any warnings or manual follow-up steps.
+8. Summarize the detected tools, `--host` vs `--isolated` choices, configured `env`/`scripts`/`mode`, and any warnings or manual follow-up steps.
 ```
 
 ## Command Reference
@@ -74,20 +77,20 @@ Global flags: `-h`, `--help` (show help), `-v`, `--version` (show version).
 | Command | Usage | Description |
 |---|---|---|
 | `init` | `brewbox init` | Create `brewbox.json`, initialize `.brewbox/`, and add `.brewbox/` to `.gitignore`. |
-| `add` | `brewbox add <pkg> [--isolated\|--host] [--version <v>]` | Add a package to `brewbox.json` and install it into `.brewbox/` (`--isolated`, default) or verify it on host Homebrew (`--host`). Use `--version <v>` for versioned formulas (e.g. `node@22`). |
-| `remove` | `brewbox remove <pkg>` | Remove a package from `brewbox.json` and uninstall it from `.brewbox/` if isolated. |
-| `install` | `brewbox install [--frozen]` | Reconcile `.brewbox/` with `brewbox.json`, verify host packages, sync strict-mode shims, and write `brewbox.lock`. With `--frozen`, fail if `brewbox.lock` is missing, out of sync, or has mismatched bottle metadata. |
-| `update` | `brewbox update [pkg...]` | Upgrade all (or specified) isolated packages in `.brewbox/` and refresh `brewbox.lock`. |
+| `add` | `brewbox add <pkg> [--host\|--isolated] [--version <v>] [--allow-source-build]` | Add a package to `brewbox.json` and install it via host Homebrew (`--host`, default, bottle-only via `--force-bottle`, exposed in `.brewbox/host-shims/`) or into `.brewbox/` (`--isolated`, opt-in). Non-relocatable `--isolated` formulas are blocked unless `--allow-source-build` is passed. Use `--version <v>` for versioned formulas (e.g. `node@22`). |
+| `remove` | `brewbox remove <pkg>` | Remove a package from `brewbox.json` and its shim in `.brewbox/host-shims/` (or uninstall it from `.brewbox/` if isolated). |
+| `install` | `brewbox install [--frozen] [--allow-source-build]` | Auto-install missing host packages (bottles only via `--force-bottle`), reconcile any isolated packages in `.brewbox/`, sync `.brewbox/host-shims/`, and write `brewbox.lock`. With `--frozen`, fail if `brewbox.lock` is missing, out of sync, or has mismatched bottle metadata. Pass `--allow-source-build` to allow compiling non-relocatable isolated formulas from source. |
+| `update` | `brewbox update [pkg...]` | Upgrade all (or specified) isolated packages in `.brewbox/` and refresh `brewbox.lock`. Host packages are left untouched with a `brew upgrade <formula>` hint. |
 | `pin` | `brewbox pin <pkg>@<version>` | Extract an exact formula version into `.brewbox/tap/`, install it, and record it in `brewbox.json`. |
 | `shell` | `brewbox shell` | Start an interactive subshell (`$SHELL`, default `/bin/zsh`) with the project `PATH`, `env`, `[brewbox]` prompt prefix, and optional `scripts.init_hook`. |
 | `run` | `brewbox run <script> [args...]`<br>`brewbox run [--] <cmd> [args...]` | Run a named script from `brewbox.json` or a direct command inside the project environment. Use `--` to force a direct command when a script shares the same name. |
 | `status` | `brewbox status` | Show project root, `.brewbox/` bootstrap state, active mode, host-shim state, declared packages, and drifted isolated packages. |
-| `doctor` | `brewbox doctor` | Diagnose host Homebrew, prefix health, missing packages, drift, and bottle relocatability. Exits non-zero when issues are found. |
+| `doctor` | `brewbox doctor` | Diagnose host Homebrew, shims, prefix health, missing packages, drift, and bottle relocatability. Exits non-zero when issues are found. |
 | `clean` | `brewbox clean [--reset]` | Prune unused isolated packages and orphaned dependencies from `.brewbox/`. Pass `--reset` to remove `.brewbox/` completely. |
 | `shellenv` | `brewbox shellenv` | Print POSIX `export` statements for `BREWBOX_ACTIVE`, `BREWBOX_ROOT`, `BREWBOX_MODE`, `PATH`, and `env` overrides (`eval "$(brewbox shellenv)"`). |
 | `generate` | `brewbox generate direnv [--force]` | Generate `.envrc` for `direnv` integration. Pass `--force` to overwrite an existing `.envrc`. |
-| `global` | `brewbox global <init\|add\|remove\|list\|path>` | Manage user-wide defaults in `~/.config/brewbox/brewbox.json`. `global add` accepts `[--isolated\|--host] [--version <v>]`. |
-| `import` | `brewbox import <Brewfile> [--isolated\|--host]` | Import Homebrew formulas from a `Brewfile` into `brewbox.json` (`--isolated` by default). |
+| `global` | `brewbox global <init\|add\|remove\|list\|path>` | Manage user-wide defaults in `~/.config/brewbox/brewbox.json`. `global add` accepts `[--host\|--isolated] [--version <v>]` (`--host` by default). |
+| `import` | `brewbox import <Brewfile> [--host\|--isolated]` | Import Homebrew formulas from a `Brewfile` into `brewbox.json` (`--host` by default). |
 | `export` | `brewbox export --brewfile [-o\|--output <path>]` | Export `brewbox.json` packages as a Homebrew `Brewfile` to stdout or a file. |
 | `completion` | `brewbox completion <zsh\|bash\|fish>` | Output shell completion scripts for `zsh`, `bash`, or `fish`. |
 
@@ -112,15 +115,15 @@ brewbox completion fish | source
   "name": "my-service",
   "mode": "strict",
   "packages": {
-    "jq": {
-      "source": "isolated"
-    },
     "node": {
-      "source": "isolated",
+      "source": "host",
       "version": "22"
     },
     "git": {
       "source": "host"
+    },
+    "jq": {
+      "source": "isolated"
     }
   },
   "env": {
@@ -135,23 +138,24 @@ brewbox completion fish | source
 
 - **`version`** (required, `1`): Manifest schema version.
 - **`name`** (optional): Display name shown when entering `brewbox shell` (defaults to the project directory name).
-- **`mode`** (optional, `"relaxed"` | `"strict"`): PATH isolation mode. Defaults to `"relaxed"`.
-- **`packages`** (required): Map of package names to `{ "source": "isolated" | "host", "version": "<optional>" }`.
-  - `"isolated"` installs the formula into `.brewbox/` using relocatable bottles.
-  - `"host"` verifies the formula is installed on host Homebrew (useful for non-relocatable bottles such as `python@3.12` or shared tools like `git`).
+- **`mode`** (optional, `"strict"` | `"relaxed"`): PATH isolation mode. Defaults to `"strict"`.
+- **`packages`** (required): Map of package names to `{ "source": "host" | "isolated", "version": "<optional>" }`.
+  - `"host"` (default) installs the formula into host Homebrew as a prebuilt bottle (`--force-bottle`, zero source builds) if missing, and exposes its binaries in `.brewbox/host-shims/`. Keg-only versioned formulas like `node@22` coexist cleanly without colliding in global `PATH`.
+  - `"isolated"` (opt-in) installs the formula into a project-local `.brewbox/` prefix. Non-relocatable formulas are blocked unless `--allow-source-build` is explicitly passed on `add` or `install`.
   - `"version"` resolves to `<name>@<version>` when `<name>` does not already contain `@`.
 - **`env`** (optional): Key-value environment variables injected into `shell`, `run`, and `shellenv`. `PATH` and `BREWBOX_*` remain managed by `brewbox`.
-- **`scripts`** (optional): Named shell commands executed via `brewbox run <script>`. The special key `init_hook` runs automatically when starting `brewbox shell`.
+- **`scripts`** (optional): Named shell commands executed via `brewbox run <script>`. Each value can be a single command string or an array of command strings executed sequentially (stopping on the first non-zero exit). The special key `init_hook` runs automatically when starting `brewbox shell`.
 
-## Strict Mode & `.brewbox/host-shims/`
+## Strict & Relaxed Mode (`.brewbox/host-shims/`)
 
-In default **`relaxed`** mode, `.brewbox/bin` and `.brewbox/sbin` are prepended to your existing `PATH`.
-
-In **`strict`** mode (`"mode": "strict"`):
+In default **`strict`** mode (`"mode": "strict"`, or omitted):
 - Global Homebrew bin directories (`/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`, `/usr/local/sbin`) are stripped from `PATH`.
-- `brewbox install`, `add`, and `remove` maintain symlinks in `.brewbox/host-shims/` for binaries provided by declared `"host"` packages only.
+- `brewbox install`, `add`, and `remove` maintain symlinks in `.brewbox/host-shims/` for binaries provided by declared `"host"` packages only (including keg-only formulas like `node@22`).
 - `PATH` resolves `.brewbox/bin`, `.brewbox/sbin`, `.brewbox/host-shims`, and standard macOS system paths.
-- `BREWBOX_ACTIVE=1`, `BREWBOX_ROOT=<project-dir>`, and `BREWBOX_MODE=<relaxed|strict>` are exported in the project environment.
+- `BREWBOX_ACTIVE=1`, `BREWBOX_ROOT=<project-dir>`, and `BREWBOX_MODE=<strict|relaxed>` are exported in the project environment.
+
+In opt-out **`relaxed`** mode (`"mode": "relaxed"`):
+- `.brewbox/bin`, `.brewbox/sbin`, and `.brewbox/host-shims` are prepended to your existing `PATH` so both declared keg-only host formulas and ambient global Homebrew tools remain available.
 
 ## Lockfile & CI
 
@@ -204,8 +208,8 @@ Share default packages, environment variables, or scripts across projects using 
 
 ```sh
 brewbox global init
-brewbox global add jq
-brewbox global add git --host
+brewbox global add git
+brewbox global add jq --isolated
 brewbox global list
 brewbox global path
 ```
@@ -217,9 +221,9 @@ When `install`, `shell`, `shellenv`, `run`, `status`, or `doctor` runs in a proj
 Migrate an existing `Brewfile` into `brewbox.json` or export a `Brewfile` for teams using `brew bundle`:
 
 ```sh
-# Import formulas from a Brewfile as isolated (default) or host packages
+# Import formulas from a Brewfile as host (default) or isolated packages
 brewbox import Brewfile
-brewbox import Brewfile --host
+brewbox import Brewfile --isolated
 
 # Export brewbox.json packages to stdout or a file
 brewbox export --brewfile
@@ -230,9 +234,9 @@ brewbox export --brewfile --output Brewfile
 
 Ready-to-copy manifests live under [`examples/`](examples/):
 
-- [`examples/hybrid`](examples/hybrid): Strict mode combining `isolated` (`jq`, `ripgrep`) and `host` (`git`) packages with `env` and `scripts.init_hook`.
-- [`examples/node`](examples/node): Isolated `node@22` and `jq` alongside host `git`.
-- [`examples/python`](examples/python): Host `python@3.12` (non-relocatable bottle) paired with isolated `ripgrep` and `jq`.
+- [`examples/hybrid`](examples/hybrid): Default `strict` mode combining `host` (`git`, `ripgrep`) and opt-in relocatable `isolated` (`jq`) packages with `env` and `scripts.init_hook`.
+- [`examples/node`](examples/node): Host `node@22` (keg-only versioned bottle exposed via `.brewbox/host-shims/`), `jq`, and `git` with zero source builds.
+- [`examples/python`](examples/python): Host `python@3.12`, `ripgrep`, and `jq` auto-installed as prebuilt bottles via `brewbox install`.
 
 ## Development & Testing
 

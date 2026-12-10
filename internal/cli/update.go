@@ -16,6 +16,7 @@ import (
 const updateUsageText = `Usage: brewbox update [pkg...]
 
 Upgrade isolated packages in .brewbox/ and refresh brewbox.lock
+(Host packages are not upgraded automatically; run "brew upgrade <formula>" to upgrade them.)
 
 Flags:
   -h, --help  Show help

@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +30,57 @@ type Manifest struct {
 	Mode     string             `json:"mode,omitempty"`
 	Packages map[string]Package `json:"packages"`
 	Env      map[string]string  `json:"env,omitempty"`
-	Scripts  map[string]string  `json:"scripts,omitempty"`
+	Scripts  map[string]Script  `json:"scripts,omitempty"`
+}
+
+type Script []string
+
+func (s Script) String() string {
+	return strings.Join(s, " && ")
+}
+
+func (s Script) MarshalJSON() ([]byte, error) {
+	if len(s) == 1 {
+		return json.Marshal(s[0])
+	}
+	return json.Marshal([]string(s))
+}
+
+func (s *Script) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errors.New("script must be a string or an array of strings")
+	}
+	switch trimmed[0] {
+	case '"':
+		var single string
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return err
+		}
+		*s = Script{single}
+		return nil
+	case '[':
+		var rawItems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+			return err
+		}
+		cmds := make(Script, 0, len(rawItems))
+		for _, item := range rawItems {
+			itemTrimmed := bytes.TrimSpace(item)
+			if len(itemTrimmed) == 0 || itemTrimmed[0] != '"' {
+				return errors.New("script array entries must be strings")
+			}
+			var cmd string
+			if err := json.Unmarshal(itemTrimmed, &cmd); err != nil {
+				return err
+			}
+			cmds = append(cmds, cmd)
+		}
+		*s = cmds
+		return nil
+	default:
+		return errors.New("script must be a string or an array of strings")
+	}
 }
 
 type Package struct {
@@ -104,7 +155,10 @@ func Merge(base, override *Manifest) *Manifest {
 			merged.Env = maps.Clone(base.Env)
 		}
 		if len(base.Scripts) > 0 {
-			merged.Scripts = maps.Clone(base.Scripts)
+			merged.Scripts = make(map[string]Script, len(base.Scripts))
+			for k, v := range base.Scripts {
+				merged.Scripts[k] = slices.Clone(v)
+			}
 		}
 	}
 	if override != nil {
@@ -126,9 +180,11 @@ func Merge(base, override *Manifest) *Manifest {
 		}
 		if len(override.Scripts) > 0 {
 			if merged.Scripts == nil {
-				merged.Scripts = map[string]string{}
+				merged.Scripts = make(map[string]Script, len(override.Scripts))
 			}
-			maps.Copy(merged.Scripts, override.Scripts)
+			for k, v := range override.Scripts {
+				merged.Scripts[k] = slices.Clone(v)
+			}
 		}
 	}
 	return merged
@@ -158,7 +214,7 @@ func Save(path string, m *Manifest) error {
 
 func (m *Manifest) EffectiveMode() string {
 	if m == nil || m.Mode == "" {
-		return ModeRelaxed
+		return ModeStrict
 	}
 	return m.Mode
 }
@@ -197,8 +253,14 @@ func (m *Manifest) Validate() error {
 		if strings.TrimSpace(name) == "" {
 			return errors.New("script name cannot be empty")
 		}
-		if strings.TrimSpace(m.Scripts[name]) == "" {
+		script := m.Scripts[name]
+		if len(script) == 0 {
 			return fmt.Errorf("script %q command cannot be empty", name)
+		}
+		for _, cmd := range script {
+			if strings.TrimSpace(cmd) == "" {
+				return fmt.Errorf("script %q command cannot be empty", name)
+			}
 		}
 	}
 	return nil

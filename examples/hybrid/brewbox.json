@@ -3,14 +3,14 @@
   "name": "hybrid-example",
   "mode": "strict",
   "packages": {
-    "jq": {
-      "source": "isolated"
-    },
-    "ripgrep": {
-      "source": "isolated"
-    },
     "git": {
       "source": "host"
+    },
+    "ripgrep": {
+      "source": "host"
+    },
+    "jq": {
+      "source": "isolated"
     }
   },
   "env": {

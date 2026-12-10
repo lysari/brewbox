@@ -91,8 +91,13 @@ func buildProjectCommand(dir string, m *manifest.Manifest, parsed parsedRunArgs)
 
 	var cmd *exec.Cmd
 	if !parsed.forceDirect {
-		if script, ok := m.Scripts[parsed.cmdName]; ok {
-			shArgs := append([]string{"-c", script, parsed.cmdName}, parsed.cmdArgs...)
+		if script, ok := m.Scripts[parsed.cmdName]; ok && len(script) > 0 {
+			var shArgs []string
+			if len(script) > 1 {
+				shArgs = append([]string{"-e", "-c", strings.Join(script, "\n"), parsed.cmdName}, parsed.cmdArgs...)
+			} else {
+				shArgs = append([]string{"-c", script[0], parsed.cmdName}, parsed.cmdArgs...)
+			}
 			cmd = exec.Command("/bin/sh", shArgs...)
 		}
 	}

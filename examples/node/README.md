@@ -1,6 +1,6 @@
 # Node.js Example
 
-Demonstrates isolating a versioned Homebrew formula (`node@22`) alongside `jq` in `.brewbox/`, while reusing `git` from the host Homebrew installation.
+Demonstrates declaring a keg-only versioned Homebrew formula (`node@22`) alongside `jq` and `git` using the default `host` source and `strict` mode. `brewbox install` auto-installs any missing prebuilt bottles (`--force-bottle`, zero source compiles) and exposes `node`, `npm`, `jq`, and `git` through `.brewbox/host-shims/`.
 
 ## Usage
 

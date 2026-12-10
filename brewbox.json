@@ -2,10 +2,10 @@
   "version": 1,
   "packages": {
     "jq": {
-      "source": "isolated"
+      "source": "host"
     },
     "node": {
-      "source": "isolated",
+      "source": "host",
       "version": "22"
     },
     "git": {

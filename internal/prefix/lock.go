@@ -231,7 +231,7 @@ func (p *Prefix) upgradeIsolated(ctx context.Context, formula string, out io.Wri
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return p.installIsolated(ctx, formula, out)
+		return p.installIsolated(ctx, formula, false, out)
 	}
 
 	if err := writeStatus(out, "Upgrading %s in %s/...\n", formula, DirName); err != nil {

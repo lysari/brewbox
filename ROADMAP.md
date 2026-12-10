@@ -10,11 +10,11 @@ Homebrew derives `HOMEBREW_PREFIX` from the location of `bin/brew` and builds pr
 
 | Approach | How It Works | Pros | Cons |
 | :--- | :--- | :--- | :--- |
-| **A. Standalone CLI + Project Prefix** *(matches draft)* | Bash/Python CLI bootstraps a local `brew` inside `.brewbox/`, sharing global `HOMEBREW_CACHE`. | Zero fork maintenance; clean repo layout; easy to install. | Non-relocatable bottles compile from source inside `.brewbox/`; slower first install. |
-| **B. Shared Store + Project Symlink Farm** | Packages install into a shared relocatable store (or default prefix where possible) and `.brewbox/bin` symlinks only declared packages. | Fast installs; reuses bottles cleanly; closer to Devbox/Nix UX. | Complex version coexistence; Homebrew formulas assume one active version per prefix. |
-| **C. Homebrew Fork / External Command** *(fits current clone)* | Extend `Homebrew/brew` directly (or ship a `brew-box` external command) with native project-prefix and lockfile hooks. | Deep access to Formula/Bottle/Tap internals in Ruby. | Ongoing upstream rebases if forked; heavier contribution surface. |
+| **A. Standalone CLI + Project Prefix** *(opt-in via `--isolated`)* | Standalone CLI bootstraps a local `brew` inside `.brewbox/`, sharing global `HOMEBREW_CACHE`. | Full per-project prefix isolation for relocatable formulas. | Non-relocatable bottles require compiling from source inside `.brewbox/` (guarded by `--allow-source-build`). |
+| **B. Shared Host Store + Project Symlink Farm** *(current default)* | Packages install as prebuilt bottles (`--force-bottle`) into host Homebrew (`/opt/homebrew` or `/usr/local`), and `.brewbox/host-shims/` symlinks only declared packages in default `strict` `PATH` mode. | Instant bottle-only installs; zero source compiles; keg-only versioned formulas (e.g. `node@22`, `python@3.12`) coexist cleanly. | Shared unversioned host formulas follow one active version on host Homebrew unless pinned or opted into `--isolated`. |
+| **C. Homebrew Fork / External Command** | Extend `Homebrew/brew` directly (or ship a `brew-box` external command) with native project-prefix and lockfile hooks. | Deep access to Formula/Bottle/Tap internals in Ruby. | Ongoing upstream rebases if forked; heavier contribution surface. |
 
-**Recommended starting point:** **Option A** for the MVP (standalone CLI + local `.brewbox/` prefix + shared `HOMEBREW_CACHE`), with a clean internal adapter so the isolation backend can evolve toward Option B or C later without breaking `brewbox.json`.
+**Current architecture:** `brewbox` uses **Option B (Shared Host Store + Project Symlink Farm)** as the default (`"source": "host"` + `"mode": "strict"`), auto-installing missing host packages via `--force-bottle` and exposing only declared binaries through `.brewbox/host-shims/`. Opt-in isolated `.brewbox/` prefixes (Option A) remain supported via `--isolated` for relocatable formulas, with non-relocatable formulas hard-blocked unless `--allow-source-build` is explicitly passed.
 
 ---
 

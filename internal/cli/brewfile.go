@@ -13,13 +13,13 @@ import (
 	"brewbox/internal/manifest"
 )
 
-const importUsageText = `Usage: brewbox import <Brewfile> [--isolated|--host]
+const importUsageText = `Usage: brewbox import <Brewfile> [--host|--isolated]
 
 Import Homebrew formulas from a Brewfile into brewbox.json
 
 Flags:
-  --isolated  Mark imported packages as isolated (default)
-  --host      Mark imported packages as host packages
+  --host      Mark imported packages as host packages (default)
+  --isolated  Mark imported packages as isolated packages
   -h, --help  Show help
 `
 
@@ -104,9 +104,9 @@ func parseImportArgs(args []string) (importOptions, bool, error) {
 		return importOptions{}, false, errors.New("missing Brewfile path")
 	}
 
-	opts.source = manifest.SourceIsolated
-	if hasHost {
-		opts.source = manifest.SourceHost
+	opts.source = manifest.SourceHost
+	if hasIsolated {
+		opts.source = manifest.SourceIsolated
 	}
 	return opts, false, nil
 }
