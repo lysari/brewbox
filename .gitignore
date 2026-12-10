@@ -1,0 +1,4 @@
+.brewbox/
+bin/
+.DS_Store
+homebrew/
