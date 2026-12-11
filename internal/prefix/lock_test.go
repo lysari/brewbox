@@ -113,6 +113,147 @@ func TestResolveLockSingleAndMultiPackage(t *testing.T) {
 	}
 }
 
+func TestResolveLockPinnedAndMixedFormulas(t *testing.T) {
+	t.Run("pinned only", func(t *testing.T) {
+		dir := makeBootstrappedDir(t)
+		prefixBrew := filepath.Join(dir, DirName, "bin", "brew")
+		pinnedPath := filepath.Join(dir, DirName, TapDirName, "Formula", "jq@1.7.1.rb")
+		if err := os.MkdirAll(filepath.Dir(pinnedPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(pinnedPath, []byte("class JqAT171 < Formula\nend\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+
+		hostInfoCalled := false
+		isolatedInfoCalled := false
+		runner := &fakeRunner{
+			onRun: func(cmd Command) ([]byte, error) {
+				if cmd.Name == "/opt/homebrew/bin/brew" {
+					switch {
+					case slices.Equal(cmd.Args, []string{"--repository"}):
+						return []byte("/opt/homebrew\n"), nil
+					case slices.Equal(cmd.Args, []string{"--cache"}):
+						return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+					case len(cmd.Args) > 0 && cmd.Args[0] == "info":
+						hostInfoCalled = true
+						return nil, errors.New("host brew info should not be called for pinned-only manifest")
+					}
+				}
+				if cmd.Name == prefixBrew && slices.Equal(cmd.Args, []string{"info", "--json=v2", "brewbox/pinned/jq@1.7.1"}) {
+					isolatedInfoCalled = true
+					return []byte(`{"formulae":[{
+						"name":"jq@1.7.1",
+						"full_name":"brewbox/pinned/jq@1.7.1",
+						"tap":"brewbox/pinned",
+						"versions":{"stable":"1.7.1"},
+						"bottle":{"stable":null}
+					}]}`), nil
+				}
+				t.Fatalf("unexpected Run command: %+v", cmd)
+				return nil, nil
+			},
+		}
+
+		m := &manifest.Manifest{
+			Version: manifest.CurrentVersion,
+			Packages: map[string]manifest.Package{
+				"jq": {Source: manifest.SourceIsolated, Version: "1.7.1"},
+			},
+		}
+
+		lf, err := newTestPrefix(dir, runner).ResolveLock(context.Background(), m)
+		if err != nil {
+			t.Fatalf("ResolveLock() failed: %v", err)
+		}
+		if hostInfoCalled {
+			t.Errorf("host brew info was called for pinned-only manifest")
+		}
+		if !isolatedInfoCalled {
+			t.Errorf("isolated brew info was not called for pinned formula")
+		}
+		if err := lf.Validate(); err != nil {
+			t.Fatalf("Validate() failed: %v", err)
+		}
+		if err := lf.VerifySync(m); err != nil {
+			t.Fatalf("VerifySync() failed: %v", err)
+		}
+		got := lf.Packages["jq"]
+		if got.Formula != "jq@1.7.1" || got.Source != manifest.SourceIsolated || got.ResolvedVersion != "1.7.1" || got.Tap != PinnedTapName {
+			t.Errorf("jq = %+v", got)
+		}
+	})
+
+	t.Run("mixed host and pinned", func(t *testing.T) {
+		dir := makeBootstrappedDir(t)
+		prefixBrew := filepath.Join(dir, DirName, "bin", "brew")
+		pinnedPath := filepath.Join(dir, DirName, TapDirName, "Formula", "jq@1.7.1.rb")
+		if err := os.MkdirAll(filepath.Dir(pinnedPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(pinnedPath, []byte("class JqAT171 < Formula\nend\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+
+		runner := &fakeRunner{
+			onRun: func(cmd Command) ([]byte, error) {
+				if cmd.Name == "/opt/homebrew/bin/brew" {
+					switch {
+					case slices.Equal(cmd.Args, []string{"--repository"}):
+						return []byte("/opt/homebrew\n"), nil
+					case slices.Equal(cmd.Args, []string{"--cache"}):
+						return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+					case slices.Equal(cmd.Args, []string{"info", "--json=v2", "git"}):
+						return []byte(`{"formulae":[{
+							"name":"git",
+							"full_name":"git",
+							"tap":"homebrew/core",
+							"versions":{"stable":"2.48.1"},
+							"bottle":{"stable":null}
+						}]}`), nil
+					}
+				}
+				if cmd.Name == prefixBrew && slices.Equal(cmd.Args, []string{"info", "--json=v2", "brewbox/pinned/jq@1.7.1"}) {
+					return []byte(`{"formulae":[{
+						"name":"jq@1.7.1",
+						"full_name":"brewbox/pinned/jq@1.7.1",
+						"tap":"brewbox/pinned",
+						"versions":{"stable":"1.7.1"},
+						"bottle":{"stable":null}
+					}]}`), nil
+				}
+				t.Fatalf("unexpected Run command: %+v", cmd)
+				return nil, nil
+			},
+		}
+
+		m := &manifest.Manifest{
+			Version: manifest.CurrentVersion,
+			Packages: map[string]manifest.Package{
+				"git": {Source: manifest.SourceHost},
+				"jq":  {Source: manifest.SourceIsolated, Version: "1.7.1"},
+			},
+		}
+
+		lf, err := newTestPrefix(dir, runner).ResolveLock(context.Background(), m)
+		if err != nil {
+			t.Fatalf("ResolveLock() failed: %v", err)
+		}
+		if err := lf.Validate(); err != nil {
+			t.Fatalf("Validate() failed: %v", err)
+		}
+		if err := lf.VerifySync(m); err != nil {
+			t.Fatalf("VerifySync() failed: %v", err)
+		}
+		if got := lf.Packages["git"]; got.Formula != "git" || got.ResolvedVersion != "2.48.1" || got.Tap != "homebrew/core" {
+			t.Errorf("git = %+v", got)
+		}
+		if got := lf.Packages["jq"]; got.Formula != "jq@1.7.1" || got.ResolvedVersion != "1.7.1" || got.Tap != PinnedTapName {
+			t.Errorf("jq = %+v", got)
+		}
+	})
+}
+
 func TestResolveLockBrewInfoError(t *testing.T) {
 	runner := &fakeRunner{
 		onRun: func(cmd Command) ([]byte, error) {

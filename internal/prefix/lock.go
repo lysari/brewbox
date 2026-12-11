@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 
@@ -99,11 +100,58 @@ func (p *Prefix) fetchFormulaInfo(ctx context.Context, formulas []string) ([]bre
 		return nil, err
 	}
 
+	var hostFormulas []string
+	var pinnedFormulas []string
+	for _, formula := range formulas {
+		pinned, err := p.hasPinnedFormula(formula)
+		if err != nil {
+			return nil, err
+		}
+		if pinned {
+			pinnedFormulas = append(pinnedFormulas, PinnedTapName+"/"+formula)
+		} else {
+			hostFormulas = append(hostFormulas, formula)
+		}
+	}
+
+	result := make([]brewFormula, 0, len(formulas))
+	if len(hostFormulas) > 0 {
+		formulae, err := p.runBrewInfo(ctx, host.BrewPath, hostFormulas, buildHostQueryEnv(os.Environ()))
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, formulae...)
+	}
+	if len(pinnedFormulas) > 0 {
+		formulae, err := p.runBrewInfo(ctx, p.BrewPath(), pinnedFormulas, buildBrewEnv(os.Environ(), host.Cache))
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, formulae...)
+	}
+	return result, nil
+}
+
+func (p *Prefix) hasPinnedFormula(formula string) (bool, error) {
+	isUnsafeFormulaName := filepath.Base(formula) != formula || formula == "." || formula == ".."
+	if isUnsafeFormulaName {
+		return false, nil
+	}
+	pinnedFormulaPath := filepath.Join(p.TapDir(), "Formula", formula+".rb")
+	if _, err := p.stat(pinnedFormulaPath); err == nil {
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("checking pinned formula %s: %w", pinnedFormulaPath, err)
+	}
+	return false, nil
+}
+
+func (p *Prefix) runBrewInfo(ctx context.Context, brewPath string, formulas []string, env []string) ([]brewFormula, error) {
 	infoArgs := append([]string{"info", "--json=v2"}, formulas...)
 	infoOut, err := p.runner.Run(ctx, Command{
-		Name: host.BrewPath,
+		Name: brewPath,
 		Args: infoArgs,
-		Env:  buildHostQueryEnv(os.Environ()),
+		Env:  env,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("querying formula info for lockfile: %w", err)

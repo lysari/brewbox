@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"brewbox/internal/lockfile"
 	"brewbox/internal/manifest"
 	"brewbox/internal/prefix"
 )
@@ -106,9 +107,19 @@ func removePackage(dir, name string, mgr packageManager, stdout io.Writer) error
 	if err := mgr.SyncHostShims(context.Background(), effective); err != nil {
 		return err
 	}
+	lf, err := mgr.ResolveLock(context.Background(), effective)
+	if err != nil {
+		return err
+	}
+	if err := lockfile.Save(filepath.Join(dir, lockfile.FileName), lf); err != nil {
+		return err
+	}
 
 	formula := prefix.FormulaName(name, pkg.Version)
 	if _, err := fmt.Fprintf(stdout, "Removed %s from %s.\n", formula, manifest.FileName); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdout, "Updated %s.\n", lockfile.FileName); err != nil {
 		return err
 	}
 	return nil

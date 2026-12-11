@@ -384,6 +384,80 @@ func TestRunInstallWritesLockfile(t *testing.T) {
 	}
 }
 
+func TestRunInstallVersionDriftWarnings(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := manifest.Default("app")
+	m.Packages["jq"] = manifest.Package{Source: manifest.SourceIsolated}
+	m.Packages["git"] = manifest.Package{Source: manifest.SourceHost}
+	if err := manifest.Save(filepath.Join(dir, manifest.FileName), m); err != nil {
+		t.Fatalf("Save(brewbox.json) failed: %v", err)
+	}
+	t.Chdir(dir)
+
+	jqVer := "1.7.0"
+	gitVer := "2.48.0"
+	fake := &fakePrefixInstaller{
+		onResolve: func(_ *manifest.Manifest) (*lockfile.Lockfile, error) {
+			return &lockfile.Lockfile{
+				Version: lockfile.CurrentVersion,
+				Packages: map[string]lockfile.LockedPackage{
+					"jq": {
+						Formula:         "jq",
+						Source:          manifest.SourceIsolated,
+						ResolvedVersion: jqVer,
+						Tap:             "homebrew/core",
+					},
+					"git": {
+						Formula:         "git",
+						Source:          manifest.SourceHost,
+						ResolvedVersion: gitVer,
+						Tap:             "homebrew/core",
+					},
+				},
+			}, nil
+		},
+	}
+	stubPrefixInstaller(t, fake)
+
+	stdout, stderr := assertRun(t, []string{"install"}, 0)
+	if stderr != "" {
+		t.Fatalf("initial install stderr = %q", stderr)
+	}
+	if strings.Contains(stdout, "Warning:") {
+		t.Errorf("initial install emitted unexpected warning: %q", stdout)
+	}
+
+	stdout, stderr = assertRun(t, []string{"install"}, 0)
+	if stderr != "" {
+		t.Fatalf("unchanged install stderr = %q", stderr)
+	}
+	if strings.Contains(stdout, "Warning:") {
+		t.Errorf("unchanged install emitted unexpected warning: %q", stdout)
+	}
+
+	jqVer = "1.7.1"
+	stdout, stderr = assertRun(t, []string{"install"}, 0)
+	if stderr != "" {
+		t.Fatalf("drifted install stderr = %q", stderr)
+	}
+	wantWarn := "Warning: jq version changed from 1.7.0 to 1.7.1 (updating brewbox.lock)"
+	if !strings.Contains(stdout, wantWarn) {
+		t.Errorf("drifted install stdout = %q, want %q", stdout, wantWarn)
+	}
+	if strings.Contains(stdout, "Warning: git") {
+		t.Errorf("unchanged package git should not trigger warning: %q", stdout)
+	}
+
+	lf, err := lockfile.Load(filepath.Join(dir, lockfile.FileName))
+	if err != nil {
+		t.Fatalf("Load(brewbox.lock) failed: %v", err)
+	}
+	if lf.Packages["jq"].ResolvedVersion != "1.7.1" {
+		t.Errorf("updated lockfile jq version = %q, want 1.7.1", lf.Packages["jq"].ResolvedVersion)
+	}
+}
+
 func TestRunInstallFrozenMissingLockfile(t *testing.T) {
 	dir := t.TempDir()
 	m := manifest.Default("app")
@@ -680,6 +754,7 @@ type fakePackageManager struct {
 	onAdd           func(name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error
 	onRemove        func(name string, pkg manifest.Package, out io.Writer) error
 	onSyncHostShims func(m *manifest.Manifest) error
+	onResolveLock   func(m *manifest.Manifest) (*lockfile.Lockfile, error)
 }
 
 func (f *fakePackageManager) Add(_ context.Context, name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error {
@@ -701,6 +776,16 @@ func (f *fakePackageManager) SyncHostShims(_ context.Context, m *manifest.Manife
 		return f.onSyncHostShims(m)
 	}
 	return nil
+}
+
+func (f *fakePackageManager) ResolveLock(_ context.Context, m *manifest.Manifest) (*lockfile.Lockfile, error) {
+	if f.onResolveLock != nil {
+		return f.onResolveLock(m)
+	}
+	return &lockfile.Lockfile{
+		Version:  lockfile.CurrentVersion,
+		Packages: map[string]lockfile.LockedPackage{},
+	}, nil
 }
 
 func assertAddInvalidArgs(t *testing.T, args []string, wantErr string) {
@@ -726,6 +811,7 @@ func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg m
 	var gotName string
 	var gotPkg manifest.Package
 	var gotAllowSourceBuild bool
+	var resolvedManifest *manifest.Manifest
 	prev := newPackageManager
 	newPackageManager = func(string) packageManager {
 		return &fakePackageManager{
@@ -735,6 +821,20 @@ func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg m
 				gotAllowSourceBuild = allowSourceBuild
 				return nil
 			},
+			onResolveLock: func(m *manifest.Manifest) (*lockfile.Lockfile, error) {
+				resolvedManifest = m
+				return &lockfile.Lockfile{
+					Version: lockfile.CurrentVersion,
+					Packages: map[string]lockfile.LockedPackage{
+						wantPkgName: {
+							Formula:         prefix.FormulaName(wantPkgName, wantPkg.Version),
+							Source:          wantPkg.Source,
+							ResolvedVersion: "1.0.0",
+							Tap:             "homebrew/core",
+						},
+					},
+				}, nil
+			},
 		}
 	}
 	t.Cleanup(func() { newPackageManager = prev })
@@ -743,11 +843,14 @@ func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg m
 	if stderr != "" {
 		t.Fatalf("Run(%v) unexpected stderr: %q", args, stderr)
 	}
-	if !strings.Contains(stdout, "Added ") {
-		t.Errorf("Run(%v) stdout = %q, want confirmation", args, stdout)
+	if !strings.Contains(stdout, "Added ") || !strings.Contains(stdout, "Updated brewbox.lock.") {
+		t.Errorf("Run(%v) stdout = %q, want Added and Updated brewbox.lock.", args, stdout)
 	}
 	if gotName != wantPkgName || gotPkg != wantPkg || gotAllowSourceBuild != wantAllowSourceBuild {
 		t.Errorf("Run(%v) Add called with (%q, %+v, allowSourceBuild=%v), want (%q, %+v, allowSourceBuild=%v)", args, gotName, gotPkg, gotAllowSourceBuild, wantPkgName, wantPkg, wantAllowSourceBuild)
+	}
+	if resolvedManifest == nil || resolvedManifest.Packages[wantPkgName] != wantPkg {
+		t.Errorf("Run(%v) ResolveLock manifest = %+v, want %q=%+v", args, resolvedManifest, wantPkgName, wantPkg)
 	}
 
 	loaded, err := manifest.Load(manifestPath)
@@ -757,6 +860,13 @@ func assertAddSuccess(t *testing.T, args []string, wantPkgName string, wantPkg m
 	savedPkg, ok := loaded.Packages[wantPkgName]
 	if !ok || savedPkg != wantPkg {
 		t.Errorf("Run(%v) saved manifest packages = %+v, want %q=%+v", args, loaded.Packages, wantPkgName, wantPkg)
+	}
+	lf, err := lockfile.Load(filepath.Join(dir, lockfile.FileName))
+	if err != nil {
+		t.Fatalf("Load(brewbox.lock) failed: %v", err)
+	}
+	if lf.Packages[wantPkgName].Formula != prefix.FormulaName(wantPkgName, wantPkg.Version) {
+		t.Errorf("Run(%v) saved lockfile = %+v, want formula %q", args, lf.Packages, prefix.FormulaName(wantPkgName, wantPkg.Version))
 	}
 }
 
@@ -825,13 +935,30 @@ func TestRunAddLeavesManifestUnchangedOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile failed: %v", err)
 	}
+	lockPath := filepath.Join(dir, lockfile.FileName)
+	initialLock := &lockfile.Lockfile{
+		Version:  lockfile.CurrentVersion,
+		Packages: map[string]lockfile.LockedPackage{},
+	}
+	if err := lockfile.Save(lockPath, initialLock); err != nil {
+		t.Fatalf("Save(brewbox.lock) failed: %v", err)
+	}
+	beforeLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(brewbox.lock) failed: %v", err)
+	}
 	t.Chdir(dir)
 
+	resolveCalled := false
 	prev := newPackageManager
 	newPackageManager = func(string) packageManager {
 		return &fakePackageManager{
 			onAdd: func(name string, _ manifest.Package, _ bool, _ io.Writer) error {
 				return &prefix.NonRelocatableFormulaError{Formula: name, NonRelocatable: []string{name}}
+			},
+			onResolveLock: func(_ *manifest.Manifest) (*lockfile.Lockfile, error) {
+				resolveCalled = true
+				return nil, nil
 			},
 		}
 	}
@@ -841,6 +968,9 @@ func TestRunAddLeavesManifestUnchangedOnFailure(t *testing.T) {
 	if !strings.Contains(stderr, "--allow-source-build") {
 		t.Errorf("stderr = %q, want --allow-source-build hint", stderr)
 	}
+	if resolveCalled {
+		t.Errorf("ResolveLock should not be called when add fails")
+	}
 
 	after, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -848,6 +978,13 @@ func TestRunAddLeavesManifestUnchangedOnFailure(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Errorf("brewbox.json was modified on failed add:\nbefore: %s\nafter:  %s", before, after)
+	}
+	afterLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(brewbox.lock) failed: %v", err)
+	}
+	if string(afterLock) != string(beforeLock) {
+		t.Errorf("brewbox.lock was modified on failed add:\nbefore: %s\nafter:  %s", beforeLock, afterLock)
 	}
 }
 
@@ -913,6 +1050,7 @@ func TestRunRemovePackageNotInManifest(t *testing.T) {
 
 func TestRunRemoveHostPackageLeavesHostUntouched(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	manifestPath := filepath.Join(dir, manifest.FileName)
 	m := manifest.Default("app")
 	m.Packages["git"] = manifest.Package{Source: manifest.SourceHost}
@@ -922,12 +1060,41 @@ func TestRunRemoveHostPackageLeavesHostUntouched(t *testing.T) {
 	}
 	t.Chdir(dir)
 
+	realPrefix := prefix.New(dir)
+	var resolvedManifest *manifest.Manifest
+	prev := newPackageManager
+	newPackageManager = func(string) packageManager {
+		return &fakePackageManager{
+			onRemove: func(name string, pkg manifest.Package, out io.Writer) error {
+				return realPrefix.Remove(context.Background(), name, pkg, out)
+			},
+			onSyncHostShims: func(m *manifest.Manifest) error {
+				return realPrefix.SyncHostShims(context.Background(), m)
+			},
+			onResolveLock: func(m *manifest.Manifest) (*lockfile.Lockfile, error) {
+				resolvedManifest = m
+				return &lockfile.Lockfile{
+					Version: lockfile.CurrentVersion,
+					Packages: map[string]lockfile.LockedPackage{
+						"jq": {
+							Formula:         "jq",
+							Source:          manifest.SourceIsolated,
+							ResolvedVersion: "1.7.1",
+							Tap:             "homebrew/core",
+						},
+					},
+				}, nil
+			},
+		}
+	}
+	t.Cleanup(func() { newPackageManager = prev })
+
 	stdout, stderr := assertRun(t, []string{"remove", "git"}, 0)
 	if stderr != "" {
 		t.Fatalf("remove wrote unexpected stderr: %q", stderr)
 	}
-	if !strings.Contains(stdout, "untouched") || !strings.Contains(stdout, "Removed git from brewbox.json") {
-		t.Errorf("remove stdout = %q, want untouched note and confirmation", stdout)
+	if !strings.Contains(stdout, "untouched") || !strings.Contains(stdout, "Removed git from brewbox.json") || !strings.Contains(stdout, "Updated brewbox.lock.") {
+		t.Errorf("remove stdout = %q, want untouched note, removal confirmation, and Updated brewbox.lock.", stdout)
 	}
 
 	loaded, err := manifest.Load(manifestPath)
@@ -940,10 +1107,83 @@ func TestRunRemoveHostPackageLeavesHostUntouched(t *testing.T) {
 	if _, exists := loaded.Packages["jq"]; !exists {
 		t.Errorf("unrelated package jq was removed: %+v", loaded.Packages)
 	}
+	if resolvedManifest == nil {
+		t.Fatalf("ResolveLock was not called on remove")
+	}
+	if _, exists := resolvedManifest.Packages["git"]; exists {
+		t.Errorf("ResolveLock received removed package git: %+v", resolvedManifest.Packages)
+	}
+	lf, err := lockfile.Load(filepath.Join(dir, lockfile.FileName))
+	if err != nil {
+		t.Fatalf("Load(brewbox.lock) failed: %v", err)
+	}
+	if _, exists := lf.Packages["git"]; exists {
+		t.Errorf("removed package git still in brewbox.lock: %+v", lf.Packages)
+	}
+	if lf.Packages["jq"].ResolvedVersion != "1.7.1" {
+		t.Errorf("lockfile jq = %+v, want 1.7.1", lf.Packages["jq"])
+	}
+}
+
+func TestRunRemoveLeavesLockfileUnchangedOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	manifestPath := filepath.Join(dir, manifest.FileName)
+	m := manifest.Default("app")
+	m.Packages["jq"] = manifest.Package{Source: manifest.SourceIsolated}
+	if err := manifest.Save(manifestPath, m); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	lockPath := filepath.Join(dir, lockfile.FileName)
+	initialLock := &lockfile.Lockfile{
+		Version: lockfile.CurrentVersion,
+		Packages: map[string]lockfile.LockedPackage{
+			"jq": {Formula: "jq", Source: manifest.SourceIsolated, ResolvedVersion: "1.7.1"},
+		},
+	}
+	if err := lockfile.Save(lockPath, initialLock); err != nil {
+		t.Fatalf("Save(brewbox.lock) failed: %v", err)
+	}
+	beforeLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(brewbox.lock) failed: %v", err)
+	}
+	t.Chdir(dir)
+
+	resolveCalled := false
+	prev := newPackageManager
+	newPackageManager = func(string) packageManager {
+		return &fakePackageManager{
+			onRemove: func(_ string, _ manifest.Package, _ io.Writer) error {
+				return errors.New("uninstall failed")
+			},
+			onResolveLock: func(_ *manifest.Manifest) (*lockfile.Lockfile, error) {
+				resolveCalled = true
+				return nil, nil
+			},
+		}
+	}
+	t.Cleanup(func() { newPackageManager = prev })
+
+	_, stderr := assertRun(t, []string{"remove", "jq"}, 1)
+	if !strings.Contains(stderr, "uninstall failed") {
+		t.Errorf("remove stderr = %q, want uninstall failed", stderr)
+	}
+	if resolveCalled {
+		t.Errorf("ResolveLock should not be called when remove fails")
+	}
+	afterLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(brewbox.lock) failed: %v", err)
+	}
+	if string(afterLock) != string(beforeLock) {
+		t.Errorf("brewbox.lock was modified on failed remove")
+	}
 }
 
 func TestRunRemoveIsolatedPackageWithoutPrefix(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	manifestPath := filepath.Join(dir, manifest.FileName)
 	m := manifest.Default("app")
 	m.Packages["node"] = manifest.Package{Source: manifest.SourceIsolated, Version: "22"}
@@ -956,8 +1196,8 @@ func TestRunRemoveIsolatedPackageWithoutPrefix(t *testing.T) {
 	if stderr != "" {
 		t.Fatalf("remove wrote unexpected stderr: %q", stderr)
 	}
-	if !strings.Contains(stdout, "Removed node@22 from brewbox.json") {
-		t.Errorf("remove stdout = %q, want removal confirmation", stdout)
+	if !strings.Contains(stdout, "Removed node@22 from brewbox.json") || !strings.Contains(stdout, "Updated brewbox.lock.") {
+		t.Errorf("remove stdout = %q, want removal confirmation and Updated brewbox.lock.", stdout)
 	}
 
 	loaded, err := manifest.Load(manifestPath)
@@ -966,6 +1206,13 @@ func TestRunRemoveIsolatedPackageWithoutPrefix(t *testing.T) {
 	}
 	if len(loaded.Packages) != 0 {
 		t.Errorf("expected empty packages after remove, got %+v", loaded.Packages)
+	}
+	lf, err := lockfile.Load(filepath.Join(dir, lockfile.FileName))
+	if err != nil {
+		t.Fatalf("Load(brewbox.lock) failed: %v", err)
+	}
+	if len(lf.Packages) != 0 {
+		t.Errorf("expected empty lockfile after removing last package, got %+v", lf.Packages)
 	}
 }
 
@@ -1532,6 +1779,199 @@ func TestRunShellZshWrapperStrictMode(t *testing.T) {
 	}
 	if strings.Contains(stdout, "/opt/homebrew/bin") || strings.Contains(stdout, "/usr/local/bin") {
 		t.Errorf("strict shell PATH leaked global Homebrew dir after sourcing .zshrc: %q", stdout)
+	}
+}
+
+func TestRunShellZshStrictModeExposesParentPathDuringRCAndEnforcesStrictPath(t *testing.T) {
+	baseDir := t.TempDir()
+	projectDir := filepath.Join(baseDir, "strict-zsh-rc")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	m := manifest.Default("strict-zsh")
+	m.Mode = manifest.ModeStrict
+	m.Scripts = map[string]manifest.Script{
+		"init_hook": {`printf 'HOOK_PATH=%s\n' "$PATH"`},
+	}
+	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), m); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	homeDir := filepath.Join(baseDir, "fake-home")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+
+	_, optBrewErr := os.Stat("/opt/homebrew/bin/brew")
+	_, usrLocalBrewErr := os.Stat("/usr/local/bin/brew")
+	hasHostBrew := optBrewErr == nil || usrLocalBrewErr == nil
+
+	userZshenv := "ZSHENV_PATH=\"$PATH\"\nexport PATH=\"/opt/homebrew/bin:$PATH\"\n"
+	userZshrc := "ZSHRC_PATH=\"$PATH\"\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"\n"
+	if hasHostBrew {
+		userZshenv += "brew --version >/dev/null && ZSHENV_BREW=ok\n"
+		userZshrc += "brew --version >/dev/null && ZSHRC_BREW=ok\n"
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".zshenv"), []byte(userZshenv), 0o644); err != nil {
+		t.Fatalf("WriteFile(.zshenv) failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".zshrc"), []byte(userZshrc), 0o644); err != nil {
+		t.Fatalf("WriteFile(.zshrc) failed: %v", err)
+	}
+
+	fakeZsh := filepath.Join(baseDir, "zsh")
+	fakeZshScript := "#!/bin/sh\n" +
+		"exec /bin/zsh -f -c '" +
+		"printf \"ENV_PATH=%s\\n\" \"$PATH\"; " +
+		"source \"$ZDOTDIR/.zshenv\"; " +
+		"printf \"AFTER_ZSHENV_PATH=%s\\n\" \"$PATH\"; " +
+		"source \"$ZDOTDIR/.zshrc\"; " +
+		"printf \"ZSHENV_PATH=%s\\n\" \"$ZSHENV_PATH\"; " +
+		"printf \"ZSHRC_PATH=%s\\n\" \"$ZSHRC_PATH\"; " +
+		"printf \"FINAL_PATH=%s\\n\" \"$PATH\"; " +
+		"printf \"ZSHENV_BREW=%s\\n\" \"${ZSHENV_BREW:-}\"; " +
+		"printf \"ZSHRC_BREW=%s\\n\" \"${ZSHRC_BREW:-}\"; " +
+		"printf \"FINAL_BREW=%s\\n\" \"$(command -v brew 2>/dev/null || echo missing)\"'\n"
+	if err := os.WriteFile(fakeZsh, []byte(fakeZshScript), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake zsh) failed: %v", err)
+	}
+
+	t.Chdir(projectDir)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd failed: %v", err)
+	}
+
+	parentPath := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+	t.Setenv(prefix.EnvActiveVar, "")
+	t.Setenv(prefix.EnvRootVar, "")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("ZDOTDIR", "")
+	t.Setenv("PATH", parentPath)
+	t.Setenv("SHELL", fakeZsh)
+
+	stdout, stderr := assertRun(t, []string{"shell"}, 0)
+	if stderr != "" {
+		t.Fatalf("strict zsh shell wrote unexpected stderr: %q", stderr)
+	}
+
+	p := prefix.New(cwd)
+	strictPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	if !strings.Contains(stdout, "ENV_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing ENV_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if !strings.Contains(stdout, "ZSHENV_PATH="+parentPath+"\n") {
+		t.Errorf("stdout missing ZSHENV_PATH=%s\ngot:\n%s", parentPath, stdout)
+	}
+	if !strings.Contains(stdout, "AFTER_ZSHENV_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing AFTER_ZSHENV_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if !strings.Contains(stdout, "ZSHRC_PATH="+parentPath+"\n") {
+		t.Errorf("stdout missing ZSHRC_PATH=%s\ngot:\n%s", parentPath, stdout)
+	}
+	if !strings.Contains(stdout, "HOOK_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing HOOK_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if !strings.Contains(stdout, "FINAL_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing FINAL_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if hasHostBrew {
+		if !strings.Contains(stdout, "ZSHENV_BREW=ok\n") {
+			t.Errorf("stdout missing ZSHENV_BREW=ok\ngot:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "ZSHRC_BREW=ok\n") {
+			t.Errorf("stdout missing ZSHRC_BREW=ok\ngot:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "FINAL_BREW=missing\n") {
+			t.Errorf("stdout missing FINAL_BREW=missing\ngot:\n%s", stdout)
+		}
+	}
+}
+
+func TestRunShellBashStrictModeExposesParentPathDuringRCAndEnforcesStrictPath(t *testing.T) {
+	baseDir := t.TempDir()
+	projectDir := filepath.Join(baseDir, "strict-bash-rc")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	m := manifest.Default("strict-bash")
+	m.Mode = manifest.ModeStrict
+	m.Scripts = map[string]manifest.Script{
+		"init_hook": {`printf 'HOOK_PATH=%s\n' "$PATH"`},
+	}
+	if err := manifest.Save(filepath.Join(projectDir, manifest.FileName), m); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	homeDir := filepath.Join(baseDir, "fake-home")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+
+	_, optBrewErr := os.Stat("/opt/homebrew/bin/brew")
+	_, usrLocalBrewErr := os.Stat("/usr/local/bin/brew")
+	hasHostBrew := optBrewErr == nil || usrLocalBrewErr == nil
+
+	userBashrc := "BASHRC_PATH=\"$PATH\"\nexport PATH=\"/opt/homebrew/bin:/usr/local/bin:$PATH\"\n"
+	if hasHostBrew {
+		userBashrc += "brew --version >/dev/null && BASHRC_BREW=ok\n"
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".bashrc"), []byte(userBashrc), 0o644); err != nil {
+		t.Fatalf("WriteFile(.bashrc) failed: %v", err)
+	}
+
+	fakeBash := filepath.Join(baseDir, "bash")
+	fakeBashScript := "#!/bin/sh\n" +
+		"exec /bin/bash -c '" +
+		"printf \"ENV_PATH=%s\\n\" \"$PATH\"; " +
+		"source \"$1\"; " +
+		"printf \"BASHRC_PATH=%s\\n\" \"$BASHRC_PATH\"; " +
+		"printf \"FINAL_PATH=%s\\n\" \"$PATH\"; " +
+		"printf \"BASHRC_BREW=%s\\n\" \"${BASHRC_BREW:-}\"; " +
+		"printf \"FINAL_BREW=%s\\n\" \"$(command -v brew 2>/dev/null || echo missing)\"' _ \"$2\"\n"
+	if err := os.WriteFile(fakeBash, []byte(fakeBashScript), 0o755); err != nil {
+		t.Fatalf("WriteFile(fake bash) failed: %v", err)
+	}
+
+	t.Chdir(projectDir)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd failed: %v", err)
+	}
+
+	parentPath := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+	t.Setenv(prefix.EnvActiveVar, "")
+	t.Setenv(prefix.EnvRootVar, "")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PATH", parentPath)
+	t.Setenv("SHELL", fakeBash)
+
+	stdout, stderr := assertRun(t, []string{"shell"}, 0)
+	if stderr != "" {
+		t.Fatalf("strict bash shell wrote unexpected stderr: %q", stderr)
+	}
+
+	p := prefix.New(cwd)
+	strictPath := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir(), "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	if !strings.Contains(stdout, "ENV_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing ENV_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if !strings.Contains(stdout, "BASHRC_PATH="+parentPath+"\n") {
+		t.Errorf("stdout missing BASHRC_PATH=%s\ngot:\n%s", parentPath, stdout)
+	}
+	if !strings.Contains(stdout, "HOOK_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing HOOK_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if !strings.Contains(stdout, "FINAL_PATH="+strictPath+"\n") {
+		t.Errorf("stdout missing FINAL_PATH=%s\ngot:\n%s", strictPath, stdout)
+	}
+	if hasHostBrew {
+		if !strings.Contains(stdout, "BASHRC_BREW=ok\n") {
+			t.Errorf("stdout missing BASHRC_BREW=ok\ngot:\n%s", stdout)
+		}
+		if !strings.Contains(stdout, "FINAL_BREW=missing\n") {
+			t.Errorf("stdout missing FINAL_BREW=missing\ngot:\n%s", stdout)
+		}
 	}
 }
 
@@ -2396,7 +2836,8 @@ type fakePrefixPinner struct {
 		name    string
 		version string
 	}
-	onPin func(name, version string, out io.Writer) error
+	onPin         func(name, version string, out io.Writer) error
+	onResolveLock func(m *manifest.Manifest) (*lockfile.Lockfile, error)
 }
 
 func (f *fakePrefixPinner) Pin(_ context.Context, name, version string, out io.Writer) error {
@@ -2408,6 +2849,16 @@ func (f *fakePrefixPinner) Pin(_ context.Context, name, version string, out io.W
 		return f.onPin(name, version, out)
 	}
 	return nil
+}
+
+func (f *fakePrefixPinner) ResolveLock(_ context.Context, m *manifest.Manifest) (*lockfile.Lockfile, error) {
+	if f.onResolveLock != nil {
+		return f.onResolveLock(m)
+	}
+	return &lockfile.Lockfile{
+		Version:  lockfile.CurrentVersion,
+		Packages: map[string]lockfile.LockedPackage{},
+	}, nil
 }
 
 func stubPrefixPinner(t *testing.T, fake prefixPinner) {
@@ -2458,21 +2909,38 @@ func TestRunPinHelpInvalidArgsAndMissingManifest(t *testing.T) {
 
 func TestRunPinSuccessUpdatesManifest(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	manifestPath := filepath.Join(dir, manifest.FileName)
 	if err := manifest.Save(manifestPath, manifest.Default("app")); err != nil {
 		t.Fatalf("Save(brewbox.json) failed: %v", err)
 	}
 	t.Chdir(dir)
 
-	fake := &fakePrefixPinner{}
+	var resolvedManifest *manifest.Manifest
+	fake := &fakePrefixPinner{
+		onResolveLock: func(m *manifest.Manifest) (*lockfile.Lockfile, error) {
+			resolvedManifest = m
+			return &lockfile.Lockfile{
+				Version: lockfile.CurrentVersion,
+				Packages: map[string]lockfile.LockedPackage{
+					"jq": {
+						Formula:         "jq@1.7.1",
+						Source:          manifest.SourceIsolated,
+						ResolvedVersion: "1.7.1",
+						Tap:             prefix.PinnedTapName,
+					},
+				},
+			}, nil
+		},
+	}
 	stubPrefixPinner(t, fake)
 
 	stdout, stderr := assertRun(t, []string{"pin", "jq@1.7.1"}, 0)
 	if stderr != "" {
 		t.Fatalf("pin wrote unexpected stderr: %q", stderr)
 	}
-	if !strings.Contains(stdout, "Pinned jq@1.7.1 in brewbox.json.") {
-		t.Errorf("pin stdout = %q, want confirmation", stdout)
+	if !strings.Contains(stdout, "Pinned jq@1.7.1 in brewbox.json.") || !strings.Contains(stdout, "Updated brewbox.lock.") {
+		t.Errorf("pin stdout = %q, want confirmation and Updated brewbox.lock.", stdout)
 	}
 	if len(fake.calls) != 1 {
 		t.Fatalf("Pin calls = %+v, want 1 call", fake.calls)
@@ -2489,10 +2957,21 @@ func TestRunPinSuccessUpdatesManifest(t *testing.T) {
 	if got := loaded.Packages["jq"]; got != wantPkg {
 		t.Errorf("manifest packages[jq] = %+v, want %+v", got, wantPkg)
 	}
+	if resolvedManifest == nil || resolvedManifest.Packages["jq"] != wantPkg {
+		t.Errorf("ResolveLock manifest = %+v, want jq=%+v", resolvedManifest, wantPkg)
+	}
+	lf, err := lockfile.Load(filepath.Join(dir, lockfile.FileName))
+	if err != nil {
+		t.Fatalf("Load(brewbox.lock) failed: %v", err)
+	}
+	if got := lf.Packages["jq"]; got.Formula != "jq@1.7.1" || got.ResolvedVersion != "1.7.1" || got.Tap != prefix.PinnedTapName {
+		t.Errorf("lockfile packages[jq] = %+v", got)
+	}
 }
 
 func TestRunPinFailureLeavesManifestUnchanged(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	manifestPath := filepath.Join(dir, manifest.FileName)
 	if err := manifest.Save(manifestPath, manifest.Default("app")); err != nil {
 		t.Fatalf("Save(brewbox.json) failed: %v", err)
@@ -2501,11 +2980,28 @@ func TestRunPinFailureLeavesManifestUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(brewbox.json) failed: %v", err)
 	}
+	lockPath := filepath.Join(dir, lockfile.FileName)
+	initialLock := &lockfile.Lockfile{
+		Version:  lockfile.CurrentVersion,
+		Packages: map[string]lockfile.LockedPackage{},
+	}
+	if err := lockfile.Save(lockPath, initialLock); err != nil {
+		t.Fatalf("Save(brewbox.lock) failed: %v", err)
+	}
+	beforeLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(brewbox.lock) failed: %v", err)
+	}
 	t.Chdir(dir)
 
+	resolveCalled := false
 	fake := &fakePrefixPinner{
 		onPin: func(_, _ string, _ io.Writer) error {
 			return errors.New("extract failed")
+		},
+		onResolveLock: func(_ *manifest.Manifest) (*lockfile.Lockfile, error) {
+			resolveCalled = true
+			return nil, nil
 		},
 	}
 	stubPrefixPinner(t, fake)
@@ -2517,6 +3013,9 @@ func TestRunPinFailureLeavesManifestUnchanged(t *testing.T) {
 	if !strings.Contains(stderr, "extract failed") {
 		t.Errorf("pin stderr = %q, want extract failed", stderr)
 	}
+	if resolveCalled {
+		t.Errorf("ResolveLock should not be called on Pin failure")
+	}
 
 	after, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -2524,6 +3023,13 @@ func TestRunPinFailureLeavesManifestUnchanged(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Errorf("brewbox.json was modified on Pin failure:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	afterLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(brewbox.lock) failed: %v", err)
+	}
+	if string(afterLock) != string(beforeLock) {
+		t.Errorf("brewbox.lock was modified on Pin failure:\nbefore:\n%s\nafter:\n%s", beforeLock, afterLock)
 	}
 }
 

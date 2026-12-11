@@ -53,6 +53,7 @@ type packageManager interface {
 	Add(ctx context.Context, name string, pkg manifest.Package, allowSourceBuild bool, out io.Writer) error
 	Remove(ctx context.Context, name string, pkg manifest.Package, out io.Writer) error
 	SyncHostShims(ctx context.Context, m *manifest.Manifest) error
+	ResolveLock(ctx context.Context, m *manifest.Manifest) (*lockfile.Lockfile, error)
 }
 
 var newPackageManager = func(dir string) packageManager {
@@ -89,6 +90,7 @@ var newPrefixUpdater = func(dir string) prefixUpdater {
 
 type prefixPinner interface {
 	Pin(ctx context.Context, name, version string, out io.Writer) error
+	ResolveLock(ctx context.Context, m *manifest.Manifest) (*lockfile.Lockfile, error)
 }
 
 var newPrefixPinner = func(dir string) prefixPinner {

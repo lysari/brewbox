@@ -65,10 +65,12 @@ func runShell(args []string, out outputStreams) int {
 }
 
 type shellConfig struct {
-	shellPath string
-	baseEnv   []string
-	pathLine  string
-	initHook  manifest.Script
+	shellPath  string
+	baseEnv    []string
+	pathLine   string
+	rcPathLine string
+	strict     bool
+	initHook   manifest.Script
 }
 
 func execProjectShell(dir string, m *manifest.Manifest, out outputStreams) int {
@@ -162,6 +164,7 @@ func buildShellCommand(p *prefix.Prefix, cfg shellConfig, mode string) (*exec.Cm
 	pathPrefix := strings.Join([]string{p.BinDir(), p.SbinDir(), p.HostShimsDir()}, string(os.PathListSeparator))
 	cfg.pathLine = fmt.Sprintf("export PATH=%s\"${PATH:+:$PATH}\"\n", quoteShellArg(pathPrefix))
 	if mode == manifest.ModeStrict {
+		cfg.strict = true
 		var strictPath string
 		for _, entry := range cfg.baseEnv {
 			if k, v, ok := strings.Cut(entry, "="); ok && k == "PATH" {
@@ -169,6 +172,11 @@ func buildShellCommand(p *prefix.Prefix, cfg shellConfig, mode string) (*exec.Cm
 			}
 		}
 		cfg.pathLine = fmt.Sprintf("export PATH=%s\n", quoteShellArg(strictPath))
+		if parentPath := os.Getenv("PATH"); parentPath != "" {
+			// Temporarily expose the parent PATH only while sourcing user rc files
+			// so host tools invoked during startup do not fail with command not found.
+			cfg.rcPathLine = fmt.Sprintf("  export PATH=%s\n", quoteShellArg(parentPath))
+		}
 	}
 
 	switch filepath.Base(cfg.shellPath) {
@@ -198,7 +206,10 @@ func buildZshCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	var zshenv strings.Builder
 	if sourceDir != "" {
 		origEnvFile := quoteShellArg(filepath.Join(sourceDir, ".zshenv"))
-		fmt.Fprintf(&zshenv, "if [ -f %s ]; then\n  . %s\nfi\n", origEnvFile, origEnvFile)
+		fmt.Fprintf(&zshenv, "if [ -f %s ]; then\n%s  . %s\nfi\n", origEnvFile, cfg.rcPathLine, origEnvFile)
+		if cfg.strict {
+			zshenv.WriteString(cfg.pathLine)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(tmpDir, ".zshenv"), []byte(zshenv.String()), 0o600); err != nil {
 		return nil, nil, fmt.Errorf("writing temporary .zshenv: %w", errors.Join(err, os.RemoveAll(tmpDir)))
@@ -212,7 +223,7 @@ func buildZshCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	}
 	if sourceDir != "" {
 		origRCFile := quoteShellArg(filepath.Join(sourceDir, ".zshrc"))
-		fmt.Fprintf(&zshrc, "if [ -f %s ]; then\n  . %s\nfi\n", origRCFile, origRCFile)
+		fmt.Fprintf(&zshrc, "if [ -f %s ]; then\n%s  . %s\nfi\n", origRCFile, cfg.rcPathLine, origRCFile)
 	}
 	zshrc.WriteString(cfg.pathLine)
 	zshrc.WriteString("case \"${PROMPT:-}\" in\n")
@@ -240,7 +251,7 @@ func buildBashCommand(cfg shellConfig) (*exec.Cmd, func(), error) {
 	var rc strings.Builder
 	if home := os.Getenv("HOME"); home != "" {
 		origRCFile := quoteShellArg(filepath.Join(home, ".bashrc"))
-		fmt.Fprintf(&rc, "if [ -f %s ]; then\n  . %s\nfi\n", origRCFile, origRCFile)
+		fmt.Fprintf(&rc, "if [ -f %s ]; then\n%s  . %s\nfi\n", origRCFile, cfg.rcPathLine, origRCFile)
 	}
 	rc.WriteString(cfg.pathLine)
 	rc.WriteString("case \"${PS1:-}\" in\n")

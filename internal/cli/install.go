@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"brewbox/internal/lockfile"
@@ -101,11 +103,20 @@ func installProject(dir string, allowSourceBuild bool, stdout io.Writer) error {
 		return err
 	}
 
+	lockPath := filepath.Join(dir, lockfile.FileName)
+	prevLock, err := lockfile.Load(lockPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	lf, err := installer.ResolveLock(ctx, m)
 	if err != nil {
 		return err
 	}
-	if err := lockfile.Save(filepath.Join(dir, lockfile.FileName), lf); err != nil {
+	if err := lockfile.Save(lockPath, lf); err != nil {
+		return err
+	}
+	if err := warnLockfileVersionChanges(prevLock, lf, stdout); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(stdout, "Updated %s.\n", lockfile.FileName); err != nil {
@@ -114,6 +125,27 @@ func installProject(dir string, allowSourceBuild bool, stdout io.Writer) error {
 	if len(m.Packages) > 0 {
 		if _, err := io.WriteString(stdout, "All packages reconciled.\n"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func warnLockfileVersionChanges(prev, next *lockfile.Lockfile, out io.Writer) error {
+	if prev == nil || next == nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(next.Packages)) {
+		prevPkg, ok := prev.Packages[name]
+		if !ok {
+			continue
+		}
+		oldVer := prevPkg.ResolvedVersion
+		newVer := next.Packages[name].ResolvedVersion
+		versionChanged := oldVer != "" && newVer != "" && oldVer != newVer
+		if versionChanged {
+			if _, err := fmt.Fprintf(out, "Warning: %s version changed from %s to %s (updating %s)\n", name, oldVer, newVer, lockfile.FileName); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

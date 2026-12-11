@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"brewbox/internal/lockfile"
 	"brewbox/internal/manifest"
 	"brewbox/internal/prefix"
 )
@@ -164,9 +165,19 @@ func addPackage(dir string, opts addOptions, mgr packageManager, stdout io.Write
 	if err := mgr.SyncHostShims(context.Background(), effective); err != nil {
 		return err
 	}
+	lf, err := mgr.ResolveLock(context.Background(), effective)
+	if err != nil {
+		return err
+	}
+	if err := lockfile.Save(filepath.Join(dir, lockfile.FileName), lf); err != nil {
+		return err
+	}
 
 	formula := prefix.FormulaName(opts.name, opts.version)
 	if _, err := fmt.Fprintf(stdout, "Added %s (%s) to %s.\n", formula, opts.source, manifest.FileName); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdout, "Updated %s.\n", lockfile.FileName); err != nil {
 		return err
 	}
 	return nil
