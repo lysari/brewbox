@@ -1569,3 +1569,288 @@ func TestEnvForManifestInjectsOverridesAndKeepsAuthoritativeVars(t *testing.T) {
 		t.Errorf("nil manifest %s = %q, want %q", EnvModeVar, val, manifest.ModeStrict)
 	}
 }
+
+func assertNoBrewboxDir(t *testing.T, projectDir string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(projectDir, DirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected no %s/ directory in %s, stat err=%v", DirName, projectDir, err)
+	}
+}
+
+func TestIsHostFormulaInstalled(t *testing.T) {
+	projectDir := t.TempDir()
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"list", "--formula", "php@8.3"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte("php@8.3\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"list", "--formula", "node@18"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte("Error: No such keg"), errors.New("exit status 1")
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+
+	installed, err := p.IsHostFormulaInstalled(context.Background(), "php@8.3")
+	if err != nil || !installed {
+		t.Fatalf("IsHostFormulaInstalled(php@8.3) = (%v, %v), want (true, nil)", installed, err)
+	}
+
+	installed, err = p.IsHostFormulaInstalled(context.Background(), "node@18")
+	if err != nil || installed {
+		t.Fatalf("IsHostFormulaInstalled(node@18) = (%v, %v), want (false, nil)", installed, err)
+	}
+
+	if _, err := p.IsHostFormulaInstalled(context.Background(), "  "); err == nil {
+		t.Error("IsHostFormulaInstalled(empty) = nil, want error")
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.IsHostFormulaInstalled(cancelledCtx, "node@18"); !errors.Is(err, context.Canceled) {
+		t.Errorf("IsHostFormulaInstalled(cancelled) err = %v, want context.Canceled", err)
+	}
+
+	assertNoBrewboxDir(t, projectDir)
+}
+
+func TestInstallHostFormula(t *testing.T) {
+	projectDir := t.TempDir()
+	installErr := errors.New("exit status 1")
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+		onStream: func(cmd Command, out io.Writer) error {
+			assertHasHostInstallEnv(t, cmd)
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"install", "--formula", "--force-bottle", "--yes", "node@20"}) {
+				_, err := io.WriteString(out, "==> Pouring node@20\n")
+				return err
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"install", "--formula", "--force-bottle", "--yes", "missing"}) {
+				return installErr
+			}
+			t.Fatalf("unexpected RunStream command: %+v", cmd)
+			return nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	var out bytes.Buffer
+	if err := p.InstallHostFormula(context.Background(), "node@20", &out); err != nil {
+		t.Fatalf("InstallHostFormula(node@20) failed: %v", err)
+	}
+	if out.String() != "==> Pouring node@20\n" {
+		t.Errorf("stdout = %q, want %q", out.String(), "==> Pouring node@20\n")
+	}
+
+	if err := p.InstallHostFormula(context.Background(), "missing", &out); !errors.Is(err, installErr) {
+		t.Errorf("InstallHostFormula(missing) err = %v, want wrapped %v", err, installErr)
+	}
+
+	if err := p.InstallHostFormula(context.Background(), "", &out); err == nil {
+		t.Error("InstallHostFormula(empty) = nil, want error")
+	}
+
+	assertNoBrewboxDir(t, projectDir)
+}
+
+func TestInstalledHostFormulas(t *testing.T) {
+	projectDir := t.TempDir()
+	listErr := errors.New("exit status 1")
+	failList := false
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"list", "--formula", "-1"}) {
+				assertHasHostQueryEnv(t, cmd)
+				if failList {
+					return nil, listErr
+				}
+				return []byte("php@8.3\nnode@20\n\npython@3.12\nnode@20\n"), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+	got, err := p.InstalledHostFormulas(context.Background())
+	if err != nil {
+		t.Fatalf("InstalledHostFormulas failed: %v", err)
+	}
+	want := []string{"node@20", "php@8.3", "python@3.12"}
+	if !slices.Equal(got, want) {
+		t.Errorf("InstalledHostFormulas() = %v, want %v", got, want)
+	}
+
+	failList = true
+	if _, err := p.InstalledHostFormulas(context.Background()); !errors.Is(err, listErr) {
+		t.Errorf("InstalledHostFormulas(error) err = %v, want wrapped %v", err, listErr)
+	}
+
+	assertNoBrewboxDir(t, projectDir)
+}
+
+func TestLinkHostFormulasPrecedenceAndNoBrewboxDir(t *testing.T) {
+	projectDir := t.TempDir()
+	kegBase := t.TempDir()
+	shimsDir := filepath.Join(t.TempDir(), "shims")
+
+	pyKeg := filepath.Join(kegBase, "python@3.12")
+	if err := os.MkdirAll(filepath.Join(pyKeg, "bin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(bin) failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(pyKeg, "sbin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(sbin) failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(pyKeg, "libexec", "bin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(libexec/bin) failed: %v", err)
+	}
+
+	binShared := filepath.Join(pyKeg, "bin", "python3")
+	sbinShared := filepath.Join(pyKeg, "sbin", "python3")
+	libexecShared := filepath.Join(pyKeg, "libexec", "bin", "python3")
+	sbinOnly := filepath.Join(pyKeg, "sbin", "py-daemon")
+	libexecShadowedBySbin := filepath.Join(pyKeg, "libexec", "bin", "py-daemon")
+	libexecPython := filepath.Join(pyKeg, "libexec", "bin", "python")
+	libexecPip := filepath.Join(pyKeg, "libexec", "bin", "pip")
+	if err := os.WriteFile(binShared, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", binShared, err)
+	}
+	if err := os.WriteFile(sbinShared, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", sbinShared, err)
+	}
+	if err := os.WriteFile(libexecShared, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", libexecShared, err)
+	}
+	if err := os.WriteFile(sbinOnly, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", sbinOnly, err)
+	}
+	if err := os.WriteFile(libexecShadowedBySbin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", libexecShadowedBySbin, err)
+	}
+	if err := os.WriteFile(libexecPython, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", libexecPython, err)
+	}
+	if err := os.WriteFile(libexecPip, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(%s) failed: %v", libexecPip, err)
+	}
+	if err := os.WriteFile(filepath.Join(pyKeg, "libexec", "bin", "notes.txt"), []byte("doc\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(notes.txt) failed: %v", err)
+	}
+
+	runner := &fakeRunner{
+		onRun: func(cmd Command) ([]byte, error) {
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--repository"}) {
+				return []byte("/opt/homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--cache"}) {
+				return []byte("/Users/dev/Library/Caches/Homebrew\n"), nil
+			}
+			if cmd.Name == "/opt/homebrew/bin/brew" && slices.Equal(cmd.Args, []string{"--prefix", "python@3.12"}) {
+				assertHasHostQueryEnv(t, cmd)
+				return []byte(pyKeg + "\n"), nil
+			}
+			t.Fatalf("unexpected Run command: %+v", cmd)
+			return nil, nil
+		},
+	}
+
+	p := newTestPrefix(projectDir, runner)
+
+	if err := p.LinkHostFormulas(context.Background(), nil, shimsDir); err != nil {
+		t.Fatalf("LinkHostFormulas(empty formulas) failed: %v", err)
+	}
+	if len(runner.runs) != 0 {
+		t.Errorf("LinkHostFormulas(empty formulas) ran %d commands, want 0", len(runner.runs))
+	}
+
+	if err := p.LinkHostFormulas(context.Background(), []string{"python@3.12"}, shimsDir); err != nil {
+		t.Fatalf("LinkHostFormulas failed: %v", err)
+	}
+
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "python3"), binShared)
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "py-daemon"), sbinOnly)
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "python"), libexecPython)
+	assertSymlinkTarget(t, filepath.Join(shimsDir, "pip"), libexecPip)
+	if _, err := os.Lstat(filepath.Join(shimsDir, "notes.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("non-executable notes.txt should not be shimmed, lstat err=%v", err)
+	}
+
+	if err := p.LinkHostFormulas(context.Background(), []string{"python@3.12"}, ""); err == nil {
+		t.Error("LinkHostFormulas(empty shimsDir) = nil, want error")
+	}
+	if err := p.LinkHostFormulas(context.Background(), []string{""}, shimsDir); err == nil {
+		t.Error("LinkHostFormulas(empty formula) = nil, want error")
+	}
+
+	assertNoBrewboxDir(t, projectDir)
+}
+
+func TestPrependShimsEnv(t *testing.T) {
+	shimsDir := "/tmp/brewbox-shims-123"
+	base := []string{
+		"HOME=/Users/dev",
+		"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+	}
+
+	got := PrependShimsEnv(base, shimsDir)
+	wantPath := strings.Join([]string{shimsDir, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}, string(os.PathListSeparator))
+	if gotPath, ok := findEnvValue(got, "PATH"); !ok || gotPath != wantPath {
+		t.Errorf("PATH = (%q, %v), want (%q, true)", gotPath, ok, wantPath)
+	}
+	if !slices.Contains(got, "HOME=/Users/dev") {
+		t.Errorf("PrependShimsEnv dropped HOME: %v", got)
+	}
+	if _, ok := findEnvValue(got, EnvActiveVar); ok {
+		t.Errorf("PrependShimsEnv unexpectedly set %s", EnvActiveVar)
+	}
+	if _, ok := findEnvValue(got, EnvRootVar); ok {
+		t.Errorf("PrependShimsEnv unexpectedly set %s", EnvRootVar)
+	}
+	if _, ok := findEnvValue(got, EnvModeVar); ok {
+		t.Errorf("PrependShimsEnv unexpectedly set %s", EnvModeVar)
+	}
+
+	// Re-applying with the same shimsDir must deduplicate.
+	again := PrependShimsEnv(got, shimsDir)
+	if gotPath, _ := findEnvValue(again, "PATH"); gotPath != wantPath {
+		t.Errorf("re-applied PATH = %q, want deduplicated %q", gotPath, wantPath)
+	}
+
+	// Missing PATH produces PATH=shimsDir.
+	noPath := PrependShimsEnv([]string{"USER=dev"}, shimsDir)
+	if gotPath, ok := findEnvValue(noPath, "PATH"); !ok || gotPath != shimsDir {
+		t.Errorf("empty PATH result = (%q, %v), want (%q, true)", gotPath, ok, shimsDir)
+	}
+
+	// Empty shimsDir returns an unchanged copy.
+	unchanged := PrependShimsEnv(base, "")
+	if !slices.Equal(unchanged, base) {
+		t.Errorf("PrependShimsEnv(empty) = %v, want %v", unchanged, base)
+	}
+}

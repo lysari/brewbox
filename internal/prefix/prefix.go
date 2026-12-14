@@ -260,6 +260,38 @@ func (p *Prefix) buildRelaxedPath(currentPath string) []string {
 	return pathEntries
 }
 
+// PrependShimsEnv returns a copy of baseEnv with shimsDir prepended to PATH
+// (deduplicated) while preserving ambient host directories.
+func PrependShimsEnv(baseEnv []string, shimsDir string) []string {
+	if strings.TrimSpace(shimsDir) == "" {
+		return slices.Clone(baseEnv)
+	}
+
+	var currentPath string
+	env := make([]string, 0, len(baseEnv)+1)
+	for _, entry := range baseEnv {
+		key, val, hasSep := strings.Cut(entry, "=")
+		if hasSep && key == "PATH" {
+			currentPath = val
+			continue
+		}
+		env = append(env, entry)
+	}
+
+	cleanShims := filepath.Clean(shimsDir)
+	pathEntries := []string{shimsDir}
+	if currentPath != "" {
+		for _, dir := range filepath.SplitList(currentPath) {
+			if dir == "" || filepath.Clean(dir) == cleanShims {
+				continue
+			}
+			pathEntries = append(pathEntries, dir)
+		}
+	}
+
+	return append(env, "PATH="+strings.Join(pathEntries, string(os.PathListSeparator)))
+}
+
 // LookPath resolves name against the PATH in env rather than the parent
 // process environment, so exec.Command can run binaries from .brewbox/bin.
 func LookPath(name string, env []string) (string, error) {
@@ -431,15 +463,37 @@ func (p *Prefix) SyncHostShims(ctx context.Context, m *manifest.Manifest) error 
 		return nil
 	}
 
+	return p.LinkHostFormulas(ctx, hostFormulas, shimsDir)
+}
+
+// LinkHostFormulas symlinks executables from each host formula's keg into
+// shimsDir, checking bin, sbin, and libexec/bin in precedence order.
+func (p *Prefix) LinkHostFormulas(ctx context.Context, formulas []string, shimsDir string) error {
+	if strings.TrimSpace(shimsDir) == "" {
+		return errors.New("shims directory cannot be empty")
+	}
+	if len(formulas) == 0 {
+		return nil
+	}
+
+	if err := os.MkdirAll(shimsDir, 0o755); err != nil {
+		return fmt.Errorf("creating %s: %w", shimsDir, err)
+	}
+
 	host, err := p.DetectHost(ctx)
 	if err != nil {
 		return err
 	}
 
-	for _, formula := range hostFormulas {
+	env := buildHostQueryEnv(os.Environ())
+	for _, formula := range formulas {
+		if strings.TrimSpace(formula) == "" {
+			return errors.New("formula name cannot be empty")
+		}
 		prefixOut, err := p.runner.Run(ctx, Command{
 			Name: host.BrewPath,
 			Args: []string{"--prefix", formula},
+			Env:  env,
 		})
 		if err != nil {
 			return fmt.Errorf("querying host brew --prefix %s: %w", formula, err)
@@ -452,6 +506,9 @@ func (p *Prefix) SyncHostShims(ctx context.Context, m *manifest.Manifest) error 
 			return err
 		}
 		if err := linkDirExecutables(filepath.Join(kegPrefix, "sbin"), shimsDir); err != nil {
+			return err
+		}
+		if err := linkDirExecutables(filepath.Join(kegPrefix, "libexec", "bin"), shimsDir); err != nil {
 			return err
 		}
 	}
@@ -634,32 +691,92 @@ func (p *Prefix) installIsolated(ctx context.Context, formula string, allowSourc
 	return writeStatus(out, "  isolated %s: installed\n", formula)
 }
 
-func (p *Prefix) ensureHostFormula(ctx context.Context, formula string, out io.Writer) error {
+func (p *Prefix) IsHostFormulaInstalled(ctx context.Context, formula string) (bool, error) {
+	if strings.TrimSpace(formula) == "" {
+		return false, errors.New("formula name cannot be empty")
+	}
+
+	host, err := p.DetectHost(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if _, err := p.runner.Run(ctx, Command{
+		Name: host.BrewPath,
+		Args: []string{"list", "--formula", formula},
+		Env:  buildHostQueryEnv(os.Environ()),
+	}); err == nil {
+		return true, nil
+	} else if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return false, nil
+}
+
+// InstallHostFormula installs a formula on host Homebrew using bottles only.
+func (p *Prefix) InstallHostFormula(ctx context.Context, formula string, out io.Writer) error {
+	if strings.TrimSpace(formula) == "" {
+		return errors.New("formula name cannot be empty")
+	}
+
 	host, err := p.DetectHost(ctx)
 	if err != nil {
 		return err
 	}
 
-	env := buildHostInstallEnv(os.Environ())
-	if _, err := p.runner.Run(ctx, Command{
+	if err := p.runner.RunStream(ctx, Command{
 		Name: host.BrewPath,
-		Args: []string{"list", "--formula", formula},
-		Env:  env,
-	}); err == nil {
+		Args: []string{"install", "--formula", "--force-bottle", "--yes", formula},
+		Env:  buildHostInstallEnv(os.Environ()),
+	}, out); err != nil {
+		return fmt.Errorf("installing host formula %s failed: %w", formula, err)
+	}
+	return nil
+}
+
+func (p *Prefix) InstalledHostFormulas(ctx context.Context) ([]string, error) {
+	host, err := p.DetectHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out, err := p.runner.Run(ctx, Command{
+		Name: host.BrewPath,
+		Args: []string{"list", "--formula", "-1"},
+		Env:  buildHostQueryEnv(os.Environ()),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing installed host formulas: %w", err)
+	}
+
+	var formulas []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(out), "\n") {
+		formula := strings.TrimSpace(line)
+		if formula == "" || seen[formula] {
+			continue
+		}
+		seen[formula] = true
+		formulas = append(formulas, formula)
+	}
+	slices.Sort(formulas)
+	return formulas, nil
+}
+
+func (p *Prefix) ensureHostFormula(ctx context.Context, formula string, out io.Writer) error {
+	installed, err := p.IsHostFormulaInstalled(ctx, formula)
+	if err != nil {
+		return err
+	}
+	if installed {
 		return writeStatus(out, "  host %s: ok\n", formula)
-	} else if ctx.Err() != nil {
-		return ctx.Err()
 	}
 
 	if err := writeStatus(out, "Installing %s on host Homebrew...\n", formula); err != nil {
 		return err
 	}
-	if err := p.runner.RunStream(ctx, Command{
-		Name: host.BrewPath,
-		Args: []string{"install", "--formula", "--force-bottle", "--yes", formula},
-		Env:  env,
-	}, out); err != nil {
-		return fmt.Errorf("installing host formula %s failed: %w", formula, err)
+	if err := p.InstallHostFormula(ctx, formula, out); err != nil {
+		return err
 	}
 	return writeStatus(out, "  host %s: installed\n", formula)
 }

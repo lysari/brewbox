@@ -15,11 +15,13 @@
 Requires macOS with host Homebrew installed and Go 1.27+ to build from source.
 
 ```sh
-# Build the CLI binary
+# Build the CLI binary and optional short alias (bbox)
 go build -o bin/brewbox ./cmd/brewbox
+ln -sf brewbox bin/bbox
 
-# Optional: symlink onto your PATH
+# Optional: symlink brewbox and its short alias bbox onto your PATH
 ln -sf "$(pwd)/bin/brewbox" /usr/local/bin/brewbox
+ln -sf "$(pwd)/bin/bbox" /usr/local/bin/bbox
 ```
 
 Initialize a project, add packages, and enter the project environment:
@@ -44,6 +46,14 @@ brewbox shell
 
 # Or run a single command or named script without entering a subshell
 brewbox run -- jq --version
+
+# Run a command with temporary Homebrew formula shims (no brewbox.json needed)
+brewbox with php@8.3 -- php -v
+
+# Direct passthrough with automatic PHP/Node/Python runtime detection & retry
+# (every command also works via the short `bbox` alias)
+brewbox laravel new example-app --go
+bbox laravel new example-app --go
 ```
 
 ## AI Agent Prompt (Existing Projects)
@@ -84,6 +94,8 @@ Global flags: `-h`, `--help` (show help), `-v`, `--version` (show version).
 | `pin` | `brewbox pin <pkg>@<version>` | Extract an exact formula version into `.brewbox/tap/`, install it, and record it in `brewbox.json`. |
 | `shell` | `brewbox shell` | Start an interactive subshell (`$SHELL`, default `/bin/zsh`) with the project `PATH`, `env`, `[brewbox]` prompt prefix, and optional `scripts.init_hook`. |
 | `run` | `brewbox run <script> [args...]`<br>`brewbox run [--] <cmd> [args...]` | Run a named script from `brewbox.json` or a direct command inside the project environment. Use `--` to force a direct command when a script shares the same name. |
+| `with` | `brewbox with [-y\|--yes] <pkg>[,<pkg>...] -- <cmd> [args...]` | Run a command with temporary host Homebrew shims prepended to `PATH` without creating `brewbox.json` or `.brewbox/`. Missing formulas prompt to install prebuilt bottles (or auto-install with `-y`/`--yes`). |
+| `<cmd>` | `brewbox <cmd> [args...]` | Direct passthrough for any command on `PATH` (for example, `brewbox laravel new example-app --go`). Detects PHP, Node, and Python version requirements from project files or stderr mismatches, prompts to install missing bottles, and retries once with temporary shims. |
 | `status` | `brewbox status` | Show project root, `.brewbox/` bootstrap state, active mode, host-shim state, declared packages, and drifted isolated packages. |
 | `doctor` | `brewbox doctor` | Diagnose host Homebrew, shims, prefix health, missing packages, drift, and bottle relocatability. Exits non-zero when issues are found. |
 | `clean` | `brewbox clean [--reset]` | Prune unused isolated packages and orphaned dependencies from `.brewbox/`. Pass `--reset` to remove `.brewbox/` completely. |

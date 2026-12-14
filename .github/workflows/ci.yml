@@ -34,4 +34,7 @@ jobs:
         run: go test -count=1 ./...
 
       - name: Build
-        run: go build -o bin/brewbox ./cmd/brewbox
+        run: |
+          go build -o bin/brewbox ./cmd/brewbox
+          ln -sf brewbox bin/bbox
+          ./bin/bbox --version

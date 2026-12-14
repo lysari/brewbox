@@ -17,6 +17,8 @@ gofmt -l ./cmd ./internal
 go vet ./...
 go test -count=1 ./...
 go build -o bin/brewbox ./cmd/brewbox
+ln -sf brewbox bin/bbox
+./bin/bbox --version
 ```
 
 `brewbox` uses only the Go standard library (`go.mod` has zero third-party dependencies).

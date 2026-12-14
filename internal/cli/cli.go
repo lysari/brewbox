@@ -15,10 +15,11 @@ import (
 
 var Version = "0.1.0-dev"
 
-const usageText = `brewbox - per-project Homebrew package isolation
+const usageText = `brewbox (alias: bbox) - per-project Homebrew package isolation
 
 Usage:
   brewbox <command> [args]
+  brewbox <cmd> [args...]
 
 Commands:
   init        Create brewbox.json, initialize .brewbox/, and update .gitignore
@@ -30,6 +31,7 @@ Commands:
   shell       Start an interactive subshell with the project environment
   shellenv    Print POSIX shell export commands for the project environment
   run         Run a single command inside the project environment
+  with        Run a command with temporary Homebrew formula shims (no brewbox.json)
   generate    Generate integration files for tools like direnv
   import      Import Homebrew formulas from a Brewfile into brewbox.json
   export      Export brewbox.json packages to a Brewfile
@@ -135,6 +137,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runShellenv(args[1:], out)
 	case "run":
 		return runRun(args[1:], out)
+	case "with":
+		return runWith(args[1:], out)
 	case "generate":
 		return runGenerate(args[1:], out)
 	case "import":
@@ -152,10 +156,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	case "completion":
 		return runCompletion(args[1:], out)
 	default:
-		if _, err := fmt.Fprintf(stderr, "brewbox: unknown command %q\nRun 'brewbox --help' for usage.\n", args[0]); err != nil {
-			return 1
-		}
-		return 2
+		return runPassthrough(args, out)
 	}
 }
 

@@ -54,8 +54,8 @@ func TestRunHelp(t *testing.T) {
 	assertHelpOutput(t, []string{"-h"})
 	assertHelpOutput(t, []string{"help"})
 
-	if !strings.Contains(usageText, "  pin ") || !strings.Contains(usageText, "  update ") || !strings.Contains(usageText, "  shellenv ") || !strings.Contains(usageText, "  generate ") || !strings.Contains(usageText, "  import ") || !strings.Contains(usageText, "  export ") || !strings.Contains(usageText, "  status ") || !strings.Contains(usageText, "  doctor ") || !strings.Contains(usageText, "  clean ") || !strings.Contains(usageText, "  global ") || !strings.Contains(usageText, "  completion ") {
-		t.Errorf("usageText missing pin, update, shellenv, generate, import, export, status, doctor, clean, global, or completion:\n%s", usageText)
+	if !strings.Contains(usageText, "bbox") || !strings.Contains(usageText, "  pin ") || !strings.Contains(usageText, "  update ") || !strings.Contains(usageText, "  shellenv ") || !strings.Contains(usageText, "  with ") || !strings.Contains(usageText, "brewbox <cmd> [args...]") || !strings.Contains(usageText, "  generate ") || !strings.Contains(usageText, "  import ") || !strings.Contains(usageText, "  export ") || !strings.Contains(usageText, "  status ") || !strings.Contains(usageText, "  doctor ") || !strings.Contains(usageText, "  clean ") || !strings.Contains(usageText, "  global ") || !strings.Contains(usageText, "  completion ") {
+		t.Errorf("usageText missing expected commands, alias, or passthrough usage:\n%s", usageText)
 	}
 }
 
@@ -2709,6 +2709,7 @@ func assertCompletionCommonTokens(t *testing.T, shell, stdout string) {
 		strings.Contains(stdout, "shell") &&
 		strings.Contains(stdout, "shellenv") &&
 		strings.Contains(stdout, "run") &&
+		strings.Contains(stdout, "with") &&
 		strings.Contains(stdout, "generate") &&
 		strings.Contains(stdout, "direnv") &&
 		strings.Contains(stdout, "import") &&
@@ -2754,10 +2755,10 @@ func TestRunCompletionScripts(t *testing.T) {
 		t.Fatalf("completion zsh wrote unexpected stderr: %q", zshErr)
 	}
 	assertCompletionCommonTokens(t, "zsh", zshOut)
-	hasZshTokens := strings.Contains(zshOut, "#compdef brewbox") &&
+	hasZshTokens := strings.Contains(zshOut, "#compdef brewbox bbox") &&
 		strings.Contains(zshOut, "_arguments") &&
 		strings.Contains(zshOut, "_describe") &&
-		strings.Contains(zshOut, "compdef _brewbox brewbox") &&
+		strings.Contains(zshOut, "compdef _brewbox brewbox bbox") &&
 		strings.Contains(zshOut, "--isolated") &&
 		strings.Contains(zshOut, "--host") &&
 		strings.Contains(zshOut, "--allow-source-build") &&
@@ -2768,6 +2769,8 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(zshOut, "--output") &&
 		strings.Contains(zshOut, "-o") &&
 		strings.Contains(zshOut, "--reset") &&
+		strings.Contains(zshOut, "--yes") &&
+		strings.Contains(zshOut, "-y") &&
 		strings.Contains(zshOut, "--help") &&
 		strings.Contains(zshOut, "-h") &&
 		strings.Contains(zshOut, "-v")
@@ -2784,7 +2787,7 @@ func TestRunCompletionScripts(t *testing.T) {
 	}
 	assertCompletionCommonTokens(t, "bash", bashOut)
 	hasBashTokens := strings.Contains(bashOut, "_brewbox_completions") &&
-		strings.Contains(bashOut, "complete -F _brewbox_completions brewbox") &&
+		strings.Contains(bashOut, "complete -F _brewbox_completions brewbox bbox") &&
 		strings.Contains(bashOut, "--isolated") &&
 		strings.Contains(bashOut, "--host") &&
 		strings.Contains(bashOut, "--allow-source-build") &&
@@ -2795,6 +2798,8 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(bashOut, "--output") &&
 		strings.Contains(bashOut, "-o") &&
 		strings.Contains(bashOut, "--reset") &&
+		strings.Contains(bashOut, "--yes") &&
+		strings.Contains(bashOut, "-y") &&
 		strings.Contains(bashOut, "--help") &&
 		strings.Contains(bashOut, "-h") &&
 		strings.Contains(bashOut, "-v")
@@ -2808,6 +2813,7 @@ func TestRunCompletionScripts(t *testing.T) {
 	}
 	assertCompletionCommonTokens(t, "fish", fishOut)
 	hasFishTokens := strings.Contains(fishOut, "complete -c brewbox") &&
+		strings.Contains(fishOut, "complete -c bbox -w brewbox") &&
 		strings.Contains(fishOut, "__fish_use_subcommand") &&
 		strings.Contains(fishOut, "__fish_seen_subcommand_from") &&
 		strings.Contains(fishOut, "-l isolated") &&
@@ -2820,6 +2826,8 @@ func TestRunCompletionScripts(t *testing.T) {
 		strings.Contains(fishOut, "-l output") &&
 		strings.Contains(fishOut, "-s o") &&
 		strings.Contains(fishOut, "-l reset") &&
+		strings.Contains(fishOut, "-l yes") &&
+		strings.Contains(fishOut, "-s y") &&
 		strings.Contains(fishOut, "-l help") &&
 		strings.Contains(fishOut, "-s h") &&
 		strings.Contains(fishOut, "-s v")

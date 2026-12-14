@@ -87,7 +87,7 @@ func parseCompletionArgs(args []string) (string, bool, error) {
 	return shell, false, nil
 }
 
-const zshCompletionScript = `#compdef brewbox
+const zshCompletionScript = `#compdef brewbox bbox
 
 _brewbox() {
   local state line
@@ -103,6 +103,7 @@ _brewbox() {
     'shell:Start an interactive subshell with the project environment'
     'shellenv:Print POSIX shell export commands for the project environment'
     'run:Run a single command inside the project environment'
+    'with:Run a command with temporary Homebrew formula shims (no brewbox.json)'
     'generate:Generate integration files for tools like direnv'
     'import:Import Homebrew formulas from a Brewfile into brewbox.json'
     'export:Export brewbox.json packages to a Brewfile'
@@ -167,6 +168,20 @@ _brewbox() {
           _arguments \
             '(-h --help)'{-h,--help}'[Show help]' \
             '*::command:_normal'
+          ;;
+        with)
+          local dash_idx
+          dash_idx=$words[(i)--]
+          if (( dash_idx < CURRENT )); then
+            shift dash_idx words
+            (( CURRENT -= dash_idx ))
+            _normal
+          else
+            _arguments \
+              '(-y --yes)'{-y,--yes}'[Install missing formulas without prompting]' \
+              '(-h --help)'{-h,--help}'[Show help]' \
+              '*:package:'
+          fi
           ;;
         install)
           _arguments \
@@ -257,7 +272,7 @@ _brewbox() {
 if [ "$funcstack[1]" = "_brewbox" ]; then
   _brewbox "$@"
 elif (( $+functions[compdef] )); then
-  compdef _brewbox brewbox
+  compdef _brewbox brewbox bbox
 fi
 `
 
@@ -269,7 +284,7 @@ const bashCompletionScript = `_brewbox_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
   fi
 
-  local commands="init add pin remove install update shell shellenv run generate import export status doctor clean global completion"
+  local commands="init add pin remove install update shell shellenv run with generate import export status doctor clean global completion"
   local global_flags="-h --help -v --version"
 
   if [ "$COMP_CWORD" -eq 1 ]; then
@@ -354,6 +369,18 @@ const bashCompletionScript = `_brewbox_completions() {
           ;;
       esac
       ;;
+    with)
+      local i saw_sep=0
+      for ((i = 2; i < COMP_CWORD; i++)); do
+        if [ "${COMP_WORDS[i]}" = "--" ]; then
+          saw_sep=1
+          break
+        fi
+      done
+      if [ "$saw_sep" -eq 0 ] && [[ "$cur" == -* ]]; then
+        COMPREPLY=( $(compgen -W "-y --yes -h --help" -- "$cur") )
+      fi
+      ;;
     init|pin|remove|update|shell|shellenv|run|status|doctor)
       if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W "-h --help" -- "$cur") )
@@ -362,7 +389,7 @@ const bashCompletionScript = `_brewbox_completions() {
   esac
 }
 
-complete -F _brewbox_completions brewbox
+complete -F _brewbox_completions brewbox bbox
 `
 
 const fishCompletionScript = `complete -c brewbox -f
@@ -379,6 +406,7 @@ complete -c brewbox -n '__fish_use_subcommand' -a update -d 'Upgrade isolated pa
 complete -c brewbox -n '__fish_use_subcommand' -a shell -d 'Start an interactive subshell with the project environment'
 complete -c brewbox -n '__fish_use_subcommand' -a shellenv -d 'Print POSIX shell export commands for the project environment'
 complete -c brewbox -n '__fish_use_subcommand' -a run -d 'Run a single command inside the project environment'
+complete -c brewbox -n '__fish_use_subcommand' -a with -d 'Run a command with temporary Homebrew formula shims (no brewbox.json)'
 complete -c brewbox -n '__fish_use_subcommand' -a generate -d 'Generate integration files for tools like direnv'
 complete -c brewbox -n '__fish_use_subcommand' -a import -d 'Import Homebrew formulas from a Brewfile into brewbox.json'
 complete -c brewbox -n '__fish_use_subcommand' -a export -d 'Export brewbox.json packages to a Brewfile'
@@ -428,5 +456,10 @@ complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subc
 complete -c brewbox -n '__fish_seen_subcommand_from global; and __fish_seen_subcommand_from add' -l version -r -d 'Pin a Homebrew versioned formula'
 complete -c brewbox -n '__fish_seen_subcommand_from global' -s h -l help -d 'Show help'
 
+complete -c brewbox -n '__fish_seen_subcommand_from with' -s y -l yes -d 'Install missing formulas without prompting'
+complete -c brewbox -n '__fish_seen_subcommand_from with' -s h -l help -d 'Show help'
+
 complete -c brewbox -n '__fish_seen_subcommand_from init pin remove update shell shellenv run status doctor' -s h -l help -d 'Show help'
+
+complete -c bbox -w brewbox
 `

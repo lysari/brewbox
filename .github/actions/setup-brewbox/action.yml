@@ -49,6 +49,7 @@ runs:
           cd "$action_repo"
           go build -o "${install_dir}/brewbox" ./cmd/brewbox
         )
+        ln -sf brewbox "${install_dir}/bbox"
         echo "$install_dir" >> "$GITHUB_PATH"
 
     - name: Cache Homebrew downloads and project prefix
